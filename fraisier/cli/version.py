@@ -237,6 +237,11 @@ def version_tag(
     on origin) is skipped, and no existing tag is ever moved. A version that
     appears twice is tagged at its first appearance, with a warning.
 
+    Without --ref, only commits on origin/<ship.pr_base> or origin's
+    default branch are tagged: a release commit that exists only on a
+    feature branch is skipped with a warning. An explicit --ref (a branch or
+    a commit SHA) tags what it names.
+
     \b
     Examples:
         fraisier version tag --dry-run
@@ -253,10 +258,11 @@ def version_tag(
         console.print(f"[red]Error:[/red] {pyproject}: {exc}")
         raise SystemExit(1) from None
 
+    config = ctx.obj.get("config") if ctx.obj else None
+    pr_base = config.ship.pr_base if config else None
+    guarded = ref is None
     if ref is None:
-        config = ctx.obj.get("config") if ctx.obj else None
-        base = config.ship.pr_base if config else None
-        base = base or _current_branch_in(repo)
+        base = pr_base or _current_branch_in(repo)
         if base is None:
             console.print(
                 "[red]Error:[/red] no --ref, no ship.pr_base and no current branch"
@@ -292,6 +298,10 @@ def version_tag(
             console.print(f"{t.tag_name(current)} (the version at {ref}) is tagged.")
 
     _print_duplicates(plan, changes)
+    if guarded and plan.to_create:
+        plan.to_create = _on_release_branches(
+            repo, plan.to_create, pr_base, ref, pyproject=pyproject, release=release
+        )
     subjects = t.commit_subjects(repo, [c.sha for c in plan.to_create])
     verb = "Would tag" if dry_run else "Tagging"
     for change in plan.to_create:
@@ -351,6 +361,38 @@ def version_tag(
 
     if failed:
         raise SystemExit(1)
+
+
+def _on_release_branches(
+    repo: Path,
+    candidates: list[VersionChange],
+    pr_base: str | None,
+    ref: str,
+    *,
+    pyproject: str,
+    release: bool,
+) -> list[VersionChange]:
+    """Keep the commits on ``origin/<ship.pr_base>`` or origin's default branch.
+
+    Applies when ``--ref`` was not given, so the history read is the
+    current branch's: a release commit on a feature branch is skipped with a
+    warning naming the command that tags it anyway (an explicit ``--ref``).
+    """
+    from fraisier.ship import tags as t
+
+    branches = t.release_branches(repo, pr_base)
+    if ref.removeprefix("origin/") in branches:
+        return candidates
+    kept = []
+    for change in candidates:
+        if t.release_branch_of(repo, change.sha, branches) is not None:
+            kept.append(change)
+            continue
+        repair = t.repair_command(
+            base=None, ref=change.sha, pyproject=pyproject, release=release
+        )
+        console.print(t.off_release_branch_note(change.sha, branches, repair))
+    return kept
 
 
 def _print_duplicates(plan: TagPlan, changes: list[VersionChange]) -> None:
@@ -537,6 +579,7 @@ def ship(
         github_release=ship_config.github_release if ship_config else False,
         pyproject=pyproject,
         merge_timeout=merge_timeout,
+        pr_base=ship_config.pr_base if ship_config else None,
     )
 
     if no_bump:
@@ -722,6 +765,8 @@ class _ShipTagging:
     github_release: bool
     pyproject: str
     merge_timeout: int
+    #: ``ship.pr_base``: with origin's default branch, where a tag may go.
+    pr_base: str | None = None
 
 
 def _ship_tag(
@@ -742,6 +787,11 @@ def _ship_tag(
     the merge left on the base branch, read from the host once the PR has
     merged — which needs ``--auto-merge --wait-deploy``; otherwise this only
     prints the command that tags it later.
+
+    Either way the commit must be on ``origin/<ship.pr_base>`` or origin's
+    default branch: a release pushed to a feature branch, or merged into
+    some other branch, is not tagged (the warning names the command that
+    tags it anyway).
     """
     from fraisier.ship import tags as t
 
@@ -797,6 +847,21 @@ def _ship_tag(
             sha = _landing_commit(repo, relpath, version, "HEAD")
         if sha is None:
             console.print(f"Tag {name} already exists, not moved")
+            return
+        branches = t.release_branches(repo, tagging.pr_base)
+        if t.release_branch_of(repo, sha, branches) is None:
+            console.print(
+                t.off_release_branch_note(
+                    sha,
+                    branches,
+                    t.repair_command(
+                        base=None,
+                        ref=sha,
+                        pyproject=tagging.pyproject,
+                        release=tagging.github_release,
+                    ),
+                )
+            )
             return
         t.tag_release(
             repo,

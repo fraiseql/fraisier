@@ -276,3 +276,59 @@ class TestDryRun:
 
         assert result.exit_code == 0, result.output
         assert "Tag: skip" in result.output
+
+
+class TestReleaseBranchGuard:
+    """Only a commit on ship.pr_base or origin's default branch is tagged."""
+
+    def test_direct_ship_from_a_feature_branch_is_not_tagged(
+        self, ship_repo, monkeypatch
+    ):
+        ship_repo.git("checkout", "-q", "-b", "feat/thing")
+        ship_repo.other_commit("thing")
+
+        result = _ship(ship_repo, monkeypatch, "patch", "--no-deploy")
+
+        assert result.exit_code == 0, result.output
+        pushed = ship_repo.git("rev-parse", "origin/feat/thing")
+        assert ship_repo.git("log", "-1", "--format=%s", pushed) == "release: v1.0.1"
+        assert ship_repo.remote_tags() == {}
+        assert ship_repo.local_tags() == {}
+        assert "not on origin/main" in result.output
+        assert f"fraisier version tag --ref {pushed} --push" in result.output
+
+    def test_direct_ship_on_ship_pr_base_is_tagged(self, ship_repo, monkeypatch):
+        _configure(ship_repo, "  pr_base: dev\n")
+        ship_repo.git("checkout", "-q", "-b", "dev")
+        ship_repo.push("dev")
+        ship_repo.git("branch", "-q", "--set-upstream-to=origin/dev")
+
+        result = _ship(ship_repo, monkeypatch, "patch", "--no-deploy")
+
+        assert result.exit_code == 0, result.output
+        assert ship_repo.remote_tags() == {"v1.0.1": ship_repo.remote_head("dev")}
+
+    def test_pr_merged_into_another_branch_is_not_tagged(
+        self, ship_repo, fake_gh, monkeypatch
+    ):
+        ship_repo.git("branch", "-q", "staging")
+        ship_repo.push("staging")
+        ship_repo.git("checkout", "-q", "-b", "feat/thing")
+        ship_repo.other_commit("thing")
+
+        result = _ship(
+            ship_repo,
+            monkeypatch,
+            "patch",
+            "--pr",
+            "--pr-base",
+            "staging",
+            "--auto-merge",
+            "--wait-deploy",
+            "--no-deploy",
+        )
+
+        assert result.exit_code == 0, result.output
+        merged = ship_repo.remote_head("staging")
+        assert ship_repo.remote_tags() == {}
+        assert f"fraisier version tag --ref {merged} --push" in result.output

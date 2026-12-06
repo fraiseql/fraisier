@@ -278,3 +278,39 @@ class TestRelease:
         assert result.exit_code == 1
         assert "v1.1.1" in ship_repo.remote_tags()
         assert "HTTP 422" in result.output
+
+
+class TestReleaseBranchGuard:
+    def _feature_release(self, repo: ShipRepo) -> str:
+        repo.git("checkout", "-q", "-b", "feat/thing")
+        sha = repo.set_version("1.0.1")
+        repo.git("push", "-q", "-u", "origin", "feat/thing")
+        return sha
+
+    def test_default_ref_on_a_feature_branch_tags_nothing(self, ship_repo, monkeypatch):
+        sha = self._feature_release(ship_repo)
+
+        result = _tag(ship_repo, monkeypatch, "--push")
+
+        assert result.exit_code == 0, result.output
+        assert ship_repo.local_tags() == {}
+        assert ship_repo.remote_tags() == {}
+        assert "not on origin/main" in result.output
+        assert f"fraisier version tag --ref {sha} --push" in result.output
+
+    def test_explicit_ref_overrides_the_guard(self, ship_repo, monkeypatch):
+        sha = self._feature_release(ship_repo)
+
+        result = _tag(ship_repo, monkeypatch, "--ref", sha, "--push")
+
+        assert result.exit_code == 0, result.output
+        assert ship_repo.remote_tags() == {"v1.0.1": sha}
+
+    def test_default_ref_on_the_default_branch_is_tagged(self, ship_repo, monkeypatch):
+        sha = ship_repo.set_version("1.0.1")
+        ship_repo.push()
+
+        result = _tag(ship_repo, monkeypatch)
+
+        assert result.exit_code == 0, result.output
+        assert ship_repo.local_tags() == {"v1.0.1": sha}

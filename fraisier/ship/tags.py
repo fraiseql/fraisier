@@ -88,6 +88,53 @@ def is_ancestor(repo: Path, sha: str, ref: str) -> bool:
     return _git(repo, "merge-base", "--is-ancestor", sha, ref).returncode == 0
 
 
+def default_branch(repo: Path, *, remote: str = "origin") -> str | None:
+    """Return *remote*'s default branch, or None when it cannot be told.
+
+    The local ``refs/remotes/<remote>/HEAD`` first (no network), then
+    ``git ls-remote --symref``.
+    """
+    local = _git(
+        repo, "symbolic-ref", "--quiet", "--short", f"refs/remotes/{remote}/HEAD"
+    )
+    if local.returncode == 0 and local.stdout.strip().startswith(f"{remote}/"):
+        return local.stdout.strip().removeprefix(f"{remote}/")
+    listing = _git(repo, "ls-remote", "--symref", remote, "HEAD", timeout=60)
+    for line in listing.stdout.splitlines():
+        head, _, name = line.partition("\t")
+        if name == "HEAD" and head.startswith("ref: refs/heads/"):
+            return head.removeprefix("ref: refs/heads/")
+    return None
+
+
+def release_branches(repo: Path, pr_base: str | None) -> list[str]:
+    """The branches a release tag may sit on: ``ship.pr_base`` and the default."""
+    branches = [pr_base, default_branch(repo)]
+    return list(dict.fromkeys(b for b in branches if b))
+
+
+def release_branch_of(repo: Path, sha: str, branches: list[str]) -> str | None:
+    """Return the first of *branches* whose ``origin/`` copy contains *sha*.
+
+    Each branch is fetched first (a failed fetch falls back to the local
+    copy). None when *sha* is on none of them.
+    """
+    for branch in branches:
+        fetch_branch(repo, branch)
+        if is_ancestor(repo, sha, f"origin/{branch}"):
+            return branch
+    return None
+
+
+def off_release_branch_note(sha: str, branches: list[str], repair: str) -> str:
+    """The warning for a commit that is on no release branch."""
+    where = " or ".join(f"origin/{b}" for b in branches) or "a release branch"
+    return (
+        f"[bold yellow]Warning:[/bold yellow] {sha[:12]} is not on {where}, "
+        f"so it is not tagged. If it is a release, tag it with:\n    {repair}"
+    )
+
+
 def version_at(repo: Path, ref: str, relpath: str) -> str | None:
     """Return the pyproject version at *ref*, or None when unreadable."""
     result = _git(repo, "show", f"{ref}:{relpath}")
@@ -325,10 +372,18 @@ def create_github_release(repo: Path, version: str, console: Console) -> bool:
     return True
 
 
-def repair_command(*, base: str | None, pyproject: str, release: bool) -> str:
-    """The ``fraisier version tag`` command that finishes a skipped tagging."""
+def repair_command(
+    *, base: str | None, pyproject: str, release: bool, ref: str | None = None
+) -> str:
+    """The ``fraisier version tag`` command that finishes a skipped tagging.
+
+    *ref* (e.g. a commit SHA) is passed as ``--ref`` as it is; otherwise
+    *base* gives ``--ref origin/<base>``.
+    """
     cmd = "fraisier version tag"
-    if base:
+    if ref:
+        cmd += f" --ref {ref}"
+    elif base:
         cmd += f" --ref origin/{base}"
     if pyproject != "pyproject.toml":
         cmd += f" --pyproject {pyproject}"
