@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from fraisier.config import ShipConfig
+    from fraisier.ship.tags import TagPlan, VersionChange
 
 logger = logging.getLogger(__name__)
 
@@ -167,6 +168,198 @@ def version_bump(
     lock_warning = refresh_uv_lock(path.parent)
     if lock_warning:
         console.print(f"[yellow]Warning:[/yellow] {lock_warning}")
+
+
+@version_group.command(name="tag")
+@click.option(
+    "--ref",
+    default=None,
+    help=(
+        "Branch whose first-parent history holds the releases "
+        "(default: origin/<ship.pr_base>, else origin/<current branch>)"
+    ),
+)
+@click.option(
+    "--pyproject",
+    "-f",
+    default="pyproject.toml",
+    help="Path to pyproject.toml (its repository is the one tagged)",
+)
+@click.option("--push", is_flag=True, help="Push the new tags to origin")
+@click.option(
+    "--release",
+    is_flag=True,
+    help="Create a GitHub Release for each pushed tag (gh release create)",
+)
+@click.option(
+    "--backfill",
+    is_flag=True,
+    help="Tag every version in the history that has no tag, not just the current one",
+)
+@click.option("--dry-run", is_flag=True, help="List the tags without creating them")
+@click.option("--no-fetch", is_flag=True, help="Do not fetch the ref from origin first")
+@click.pass_context
+def version_tag(
+    ctx: click.Context,
+    ref: str | None,
+    pyproject: str,
+    push: bool,
+    release: bool,
+    backfill: bool,
+    dry_run: bool,
+    no_fetch: bool,
+) -> None:
+    """Tag the commit where each version landed as v<version>.
+
+    A version lands at the first-parent commit of --ref where the version in
+    pyproject.toml changes to it: the release commit of a direct push, or
+    the squash/merge commit a release PR left on its base. Without
+    --backfill, only the version at --ref is considered; with it, every
+    version in the history is. A version that is already tagged (locally or
+    on origin) is skipped, and no existing tag is ever moved. A version that
+    appears twice is tagged at its first appearance, with a warning.
+
+    \b
+    Examples:
+        fraisier version tag --dry-run
+        fraisier version tag --push
+        fraisier version tag --ref origin/dev --backfill --dry-run
+        fraisier version tag --ref origin/dev --backfill --push
+        fraisier version tag --push --release
+    """
+    from fraisier.ship import tags as t
+
+    try:
+        repo, relpath = t.locate_pyproject(Path(pyproject))
+    except (t.TaggingError, ValueError) as exc:
+        console.print(f"[red]Error:[/red] {pyproject}: {exc}")
+        raise SystemExit(1) from None
+
+    if ref is None:
+        config = ctx.obj.get("config") if ctx.obj else None
+        base = config.ship.pr_base if config else None
+        base = base or _current_branch_in(repo)
+        if base is None:
+            console.print(
+                "[red]Error:[/red] no --ref, no ship.pr_base and no current branch"
+            )
+            raise SystemExit(1)
+        ref = f"origin/{base}"
+
+    if not no_fetch and ref.startswith("origin/"):
+        problem = t.fetch_branch(repo, ref.removeprefix("origin/"))
+        if problem:
+            console.print(
+                f"[yellow]Warning:[/yellow] could not fetch {ref}: {problem}; "
+                "using the local copy."
+            )
+
+    try:
+        t.resolve_commit(repo, ref)
+        changes = t.version_changes(repo, ref, relpath)
+        existing = t.existing_tags(repo)
+    except t.TaggingError as exc:
+        console.print(f"[red]Error:[/red] {exc}")
+        raise SystemExit(1) from None
+
+    if backfill:
+        plan = t.plan_backfill(changes, existing)
+    else:
+        current = t.version_at(repo, ref, relpath)
+        if current is None:
+            console.print(f"[red]Error:[/red] no version in {relpath} at {ref}")
+            raise SystemExit(1)
+        plan = t.plan_current(changes, current, existing)
+        if plan.already_tagged:
+            console.print(f"{t.tag_name(current)} (the version at {ref}) is tagged.")
+
+    _print_duplicates(plan, changes)
+    subjects = t.commit_subjects(repo, [c.sha for c in plan.to_create])
+    verb = "Would tag" if dry_run else "Tagging"
+    for change in plan.to_create:
+        console.print(
+            f"{verb} {t.tag_name(change.version)} at {change.sha[:12]} "
+            f"{subjects.get(change.sha, '')}"
+        )
+    if backfill:
+        console.print(
+            f"{len(plan.to_create)} tag(s) to create, "
+            f"{len(plan.already_tagged)} version(s) already tagged, "
+            f"{len(changes)} version change(s) on {ref}."
+        )
+    if dry_run:
+        if push and plan.to_create:
+            console.print(f"Would push {len(plan.to_create)} tag(s) to origin.")
+        if release:
+            console.print("Would create a GitHub Release for each pushed tag.")
+        return
+
+    failed = False
+    created: list[str] = []
+    for change in plan.to_create:
+        try:
+            t.create_tag(repo, change.version, change.sha)
+            created.append(change.version)
+        except t.TaggingError as exc:
+            console.print(f"[yellow]Warning:[/yellow] {exc}")
+            failed = True
+    if created:
+        success(f"Created {len(created)} tag(s)")
+
+    pushed = False
+    if push and created:
+        try:
+            t.push_tags(repo, created)
+            pushed = True
+            success(f"Pushed {len(created)} tag(s) to origin")
+        except t.TaggingError as exc:
+            console.print(f"[red]Push failed:[/red] {exc}")
+            failed = True
+    elif created:
+        console.print("Tags are local; push them with --push.")
+
+    if release:
+        targets = list(created) if pushed else []
+        if not backfill and plan.already_tagged:
+            targets += plan.already_tagged
+        if created and not pushed:
+            console.print(
+                "[yellow]Warning:[/yellow] --release needs the tags on GitHub; "
+                "pass --push to release the new ones."
+            )
+        for version in targets:
+            if not t.create_github_release(repo, version, console):
+                failed = True
+
+    if failed:
+        raise SystemExit(1)
+
+
+def _print_duplicates(plan: TagPlan, changes: list[VersionChange]) -> None:
+    """Warn about every version that lands more than once."""
+    first: dict[str, str] = {}
+    for change in changes:
+        first.setdefault(change.version, change.sha)
+    for version, later in plan.duplicates.items():
+        console.print(
+            f"[yellow]Warning:[/yellow] v{version} lands {len(later) + 1} times; "
+            f"using the first ({first[version][:12]}), ignoring "
+            f"{', '.join(s[:12] for s in later)}"
+        )
+
+
+def _current_branch_in(repo: Path) -> str | None:
+    """Return *repo*'s current branch, or None on detached HEAD."""
+    import subprocess
+
+    result = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "--abbrev-ref", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    branch = result.stdout.strip() if result.returncode == 0 else ""
+    return branch if branch and branch != "HEAD" else None
 
 
 @main.command(name="ship")
