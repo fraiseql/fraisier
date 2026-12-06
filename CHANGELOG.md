@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.101.0] - 2026-12-06
+
 **⚠️ Changes to read before upgrading:** the webhook no longer takes the git
 provider from the request (set `git.provider` or `FRAISIER_GIT_PROVIDER`),
 `GET /fraises` needs the deployment token, the root helpers refuse every
@@ -14,6 +16,33 @@ request when their unit names no existing `--deploy-user`, and **a deploy socket
 now belongs to the deploy user alone**: a program running as another user (a web
 application as `www-data`, say) that triggers deploys through it needs
 `scaffold.deploy_socket_allowed_group`.
+
+### Added
+
+- **`fraisier ship` tags what it ships.** It used to create no tag at all, so
+  a tag-triggered release workflow never ran. The annotated `v<version>` tag
+  goes on the commit that lands the version on the branch: the release commit
+  of a direct push (pushed right after the branch), or, for `--pr`, the
+  squash/merge commit on the base, read from the PR once it has merged. `ship
+  --pr` waits for that merge only with `--auto-merge --wait-deploy` (up to the
+  new `--merge-timeout`, default 1800 s); otherwise it prints the command that
+  tags the version after the merge. An existing tag is never moved, and a
+  failure to tag never fails the ship: it warns with the repair command. Turn
+  it off with `--no-tag` or `ship.tag: false`. Only a commit on
+  `origin/<ship.pr_base>` or origin's default branch is tagged, so a ship from
+  a feature branch (or a PR merged elsewhere) warns instead of tagging; and
+  ship does not wait for a PR whose auto-merge is not enabled.
+- **`fraisier version tag`** tags the commit where the version at `--ref`
+  landed, and with `--backfill` every untagged version in the first-parent
+  history. `--push` pushes the new tags (and only them) in one push,
+  `--dry-run` lists them. Idempotent: tagged versions are skipped, a version
+  that lands twice is tagged at its first appearance with a warning; without
+  `--ref`, a release commit found only on a feature branch is skipped with a
+  warning naming `--ref <sha>`.
+- **GitHub Releases, opt-in**: `ship.github_release: true`, or `version tag
+  --release`, runs `gh release create v<version> --verify-tag
+  --generate-notes` after the tag is pushed, skipping an existing release.
+  Off by default, since a project may already release from its tags.
 
 ### Changed
 
@@ -79,35 +108,6 @@ application as `www-data`, say) that triggers deploys through it needs
   `FRAISIER_TRUSTED_PROXIES` and reads `X-Forwarded-For` from the right.
 - **Uploads that need sudo are staged in a private directory** created with
   `mktemp`, not at a predictable path under `/tmp`.
-
-### Added
-
-- **`fraisier ship` tags what it ships.** It used to create no tag at all, so
-  a tag-triggered release workflow never ran. The annotated `v<version>` tag
-  goes on the commit that lands the version on the branch: the release commit
-  of a direct push (pushed right after the branch), or, for `--pr`, the
-  squash/merge commit on the base, read from the PR once it has merged. `ship
-  --pr` waits for that merge only with `--auto-merge --wait-deploy` (up to the
-  new `--merge-timeout`, default 1800 s); otherwise it prints the command that
-  tags the version after the merge. An existing tag is never moved, and a
-  failure to tag never fails the ship: it warns with the repair command. Turn
-  it off with `--no-tag` or `ship.tag: false`. Only a commit on
-  `origin/<ship.pr_base>` or origin's default branch is tagged, so a ship from
-  a feature branch (or a PR merged elsewhere) warns instead of tagging; and
-  ship does not wait for a PR whose auto-merge is not enabled.
-- **`fraisier version tag`** tags the commit where the version at `--ref`
-  landed, and with `--backfill` every untagged version in the first-parent
-  history. `--push` pushes the new tags (and only them) in one push,
-  `--dry-run` lists them. Idempotent: tagged versions are skipped, a version
-  that lands twice is tagged at its first appearance with a warning; without
-  `--ref`, a release commit found only on a feature branch is skipped with a
-  warning naming `--ref <sha>`.
-- **GitHub Releases, opt-in**: `ship.github_release: true`, or `version tag
-  --release`, runs `gh release create v<version> --verify-tag
-  --generate-notes` after the tag is pushed, skipping an existing release.
-  Off by default, since a project may already release from its tags.
-
-### Fixed
 
 - **`fraisier version bump --no-tag` did nothing.** The flag was accepted
   and ignored. `version bump` does not commit, so it cannot tag; it now
