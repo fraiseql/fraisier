@@ -326,8 +326,7 @@ Database Recording
 
 **Endpoints**:
 
-- `POST /webhook` - Universal endpoint (auto-detects provider)
-- `POST /webhook?provider=github` - Explicit provider
+- `POST /webhook` - Universal endpoint (the configured provider's signatures)
 - `GET /health` - Health check
 - `GET /providers` - List supported providers
 

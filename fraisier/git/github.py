@@ -2,9 +2,11 @@
 
 Replay protection
 -----------------
-Webhook deliveries are deduplicated using the ``X-GitHub-Delivery`` UUID header.
-After HMAC signature verification, every request is checked against a TTL'd
-in-memory LRU set (``_delivery_dedupe``).  Deliveries seen within
+Webhook deliveries, from every provider, are deduplicated on the SHA-256 of
+their body: the part the signature covers. (The ``X-GitHub-Delivery`` id is
+outside the signature, so a captured body would replay under a fresh one.)
+After signature verification, every request is checked against a TTL'd
+in-memory LRU set (``_delivery_dedupe``).  Bodies seen within
 ``WEBHOOK_DEDUPE_WINDOW_SECONDS`` (10 min) are rejected with HTTP 409.
 
 **Single-process limitation**: the in-memory store is not shared across
@@ -25,7 +27,7 @@ from .base import GitProvider, WebhookEvent
 
 
 class _DeliveryDedupe:
-    """TTL'd LRU set of recently-seen X-GitHub-Delivery UUIDs.
+    """TTL'd LRU set of recently-seen deliveries, keyed by body digest.
 
     Single-process only.  If fraisier ever runs multiple webhook workers,
     this MUST be replaced with a shared store (SQLite or similar).
@@ -50,6 +52,11 @@ class _DeliveryDedupe:
                 del self._store[oldest]
             self._store[delivery_id] = now
             return False
+
+    def forget(self, key: str) -> None:
+        """Drop *key*, so the same delivery is accepted again (it was refused)."""
+        with self._lock:
+            self._store.pop(key, None)
 
     def _prune(self, now: float) -> None:
         # Must be called with self._lock held.

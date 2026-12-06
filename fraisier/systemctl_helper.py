@@ -46,8 +46,6 @@ _ALLOWED_ACTIONS: frozenset[str] = frozenset(
 
 _SYSTEMCTL = "/usr/bin/systemctl"
 
-_peer_creds_skip_warned = False
-
 
 def _send_error(conn: socket.socket, message: str) -> None:
     """Send an error response to *conn*."""
@@ -156,20 +154,16 @@ def _serve_connection(
 ) -> None:
     """Enforce SO_PEERCRED then dispatch one request to ``_handle_connection``.
 
-    ``expected_uid=None`` is the v0.29 transitional fallback — log a one-time
-    warning (the unit hasn't been re-rendered with ``--deploy-uid`` yet) and
-    process the request anyway.
+    A root helper with no deploy uid to check against serves nobody.
     """
-    global _peer_creds_skip_warned
     if expected_uid is None:
-        if not _peer_creds_skip_warned:
-            logger.warning(
-                "SO_PEERCRED check disabled: --deploy-uid not provided. "
-                "Re-render this helper's unit with v0.29 scaffold-install "
-                "to close the trust gap (will become mandatory in v0.30)."
+        logger.error("Refusing connection: no --deploy-user/--deploy-uid to check")
+        with conn:
+            _send_error(
+                conn,
+                "peer credentials cannot be checked: the helper unit names no "
+                "--deploy-user that exists on this host",
             )
-            _peer_creds_skip_warned = True
-        _handle_connection(conn, allowed_services)
         return
     try:
         check_peer_creds(conn, expected_uid=expected_uid)

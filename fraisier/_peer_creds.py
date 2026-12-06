@@ -20,6 +20,8 @@ This module performs no IO at import time and has no side effects.
 
 from __future__ import annotations
 
+import grp
+import pwd
 import socket
 import struct
 from dataclasses import dataclass
@@ -50,8 +52,8 @@ def extract_deploy_uid(argv: list[str]) -> tuple[int | None, list[str]]:
       scaffold``. The renderer emits this form.
 
     No flag, malformed flag, missing user, non-integer UID → ``(None, argv)``.
-    The caller logs a transitional warning and runs without ``SO_PEERCRED``
-    enforcement (v0.30 will make the flag mandatory).
+    Every helper then refuses each connection: without a uid there is no one
+    it may serve.
     """
     remaining = list(argv)
     uid = _pop_uid_flag(remaining)
@@ -87,6 +89,33 @@ def _pop_user_flag(argv: list[str]) -> tuple[int | None, list[str]]:
     except KeyError:
         return None, argv
     return uid, argv[:i] + argv[i + 2 :]
+
+
+def peer_may_deploy(
+    creds: PeerCreds, *, deploy_uid: int, allowed_group: str | None = None
+) -> bool:
+    """Whether a deploy socket's peer may trigger a deploy.
+
+    The deploy user and root always; members of *allowed_group* (by the
+    peer's group id or by membership) only when the operator named one with
+    ``scaffold.deploy_socket_allowed_group``. A group that does not exist
+    allows no one.
+    """
+    if creds.uid in (deploy_uid, 0):
+        return True
+    if not allowed_group:
+        return False
+    try:
+        group = grp.getgrnam(allowed_group)
+    except KeyError:
+        return False
+    if creds.gid == group.gr_gid:
+        return True
+    try:
+        name = pwd.getpwuid(creds.uid).pw_name
+    except KeyError:
+        return False
+    return name in group.gr_mem
 
 
 def check_peer_creds(conn: socket.socket, *, expected_uid: int) -> PeerCreds:

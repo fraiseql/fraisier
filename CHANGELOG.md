@@ -7,6 +7,79 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+**⚠️ Changes to read before upgrading:** the webhook no longer takes the git
+provider from the request (set `git.provider` or `FRAISIER_GIT_PROVIDER`),
+`GET /fraises` needs the deployment token, the root helpers refuse every
+request when their unit names no existing `--deploy-user`, and **a deploy socket
+now belongs to the deploy user alone**: a program running as another user (a web
+application as `www-data`, say) that triggers deploys through it needs
+`scaffold.deploy_socket_allowed_group`.
+
+### Changed
+
+- **Deploy sockets belong to the deploy user, mode 0600.** They were
+  `www-data:www-data`, mode 0660, so every member of `www-data` could start a
+  deploy. `deploy-daemon` now also checks the connecting process
+  (`SO_PEERCRED`) and refuses anyone but the deploy user and root. To let
+  another group trigger deploys, set `scaffold.deploy_socket_allowed_group:
+  <group>` (socket mode 0660, the daemon accepts that group), then re-run
+  `scaffold` and `scaffold-install`. `scaffold.socket_user` and
+  `scaffold.socket_group`, which were never read, are now refused with a
+  message naming the new key.
+- **The webhook's git provider comes from configuration only.** `git.provider`
+  in `fraises.yaml`, overridden by `FRAISIER_GIT_PROVIDER`, default `github`.
+  The `?provider=` query parameter and provider-specific headers no longer
+  choose it, and each provider accepts only its own signature header: Gitea
+  takes `X-Gitea-Signature` / `X-Gogs-Signature`, no longer
+  `X-Hub-Signature-256`.
+- **Redelivered webhooks are recognised by their body.** Deduplication keys on a
+  SHA-256 of the signed body for every provider, not only GitHub's delivery id
+  (still required on GitHub). A delivery refused with 503 while draining can be
+  retried.
+- **`GET /fraises` and the fraise detail endpoint need the deployment token**
+  (`X-Deployment-Token`), like the other API endpoints.
+- **The root helpers refuse to serve without a peer check.** The systemctl,
+  install and unit-installer helpers answered with only a warning when their
+  unit named no `--deploy-user` that exists on the host; they now refuse every
+  request with that reason.
+- **A deployed unit may start only the project's own units.** `Requires=`,
+  `Wants=`, `BindsTo=`, `OnFailure=`, `OnSuccess=`, a timer's `Unit=`,
+  `WantedBy=` and `RequiredBy=` must name a unit of the project (or an instance
+  of one of its templates) or one of a short list of system targets
+  (`multi-user.target`, `network-online.target`, `postgresql.service`, …).
+  Ordering keys (`After=`, `Before=`, `PartOf=`, `Requisite=`) are unchanged.
+- **`FRAISIER_WEBHOOK_RATE_LIMIT` sets the webhook rate limit**, as documented;
+  `FRAISIER_RATE_LIMIT` is still read when it is unset.
+
+### Fixed
+
+- **A failed deploy rolls back to its own environment's previous deploy.**
+  Environments of a fraise share one bare repository, and rollback went back to
+  its `HEAD`, which another environment's deploy may have moved: production
+  could roll back onto the staging branch's code. Each deploy now records its
+  commit as `refs/fraisier/deployed/<fraise>/<environment>`. A failed first
+  deploy is reported `FAILED` instead of "rolling back" to a commit that was
+  never deployed.
+- **A fraise configured with `clone_url` deploys.** The bare clone had no fetch
+  refspec, so `origin/<branch>` never existed and every deploy failed. New
+  clones get one, and so does an existing clone without one.
+- **The unit validator reads line continuations as systemd does**: a line
+  continues only when it ends in an odd number of backslashes, and comments
+  inside a continuation are dropped. A line ending in an even number of
+  backslashes is refused.
+- **The pgBackRest helper's production guard reads what PostgreSQL reads**:
+  `include`, `include_if_exists` and `include_dir` files, parameter names in any
+  case (`ARCHIVE_COMMAND`), and server options from `pg_ctl.conf` and
+  `postmaster.opts`.
+- **A push from another repository deploys nothing.** When a fraise's
+  `clone_url` names a hosted repository, the push must come from it.
+- **The webhook body is capped** at `FRAISIER_WEBHOOK_MAX_BODY_BYTES` (default
+  25 MiB); a larger body gets 413 before its signature is checked.
+- **The rate limiter counts per client behind a proxy.** It now honours
+  `FRAISIER_TRUSTED_PROXIES` and reads `X-Forwarded-For` from the right.
+- **Uploads that need sudo are staged in a private directory** created with
+  `mktemp`, not at a predictable path under `/tmp`.
+
 ## [0.100.0] - 2026-11-13
 
 ### Changed

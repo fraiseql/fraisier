@@ -38,6 +38,7 @@ import logging
 import os
 import pwd
 import re
+import shlex
 import socket
 import subprocess
 import sys
@@ -146,6 +147,121 @@ class HelperError(Exception):
     """An operation this helper refuses or could not complete."""
 
 
+#: How deep ``include`` may nest before the guard stops following it.
+#: PostgreSQL itself stops at 10.
+_MAX_INCLUDE_DEPTH = 10
+
+_SETTING_LINE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_.-]*)\s*=?\s*(.*?)\s*$")
+
+
+def _read(path: Path) -> str:
+    try:
+        return path.read_text(errors="replace")
+    except OSError:
+        return ""
+
+
+def _unquote(value: str) -> str:
+    """A configuration value without its quotes or trailing comment."""
+    value = value.strip()
+    if value.startswith("'"):
+        end = value.find("'", 1)
+        while end != -1 and value[end + 1 : end + 2] == "'":
+            end = value.find("'", end + 2)  # '' is an escaped quote
+        return value[1:end].replace("''", "'") if end != -1 else value[1:]
+    return value.split("#", 1)[0].strip()
+
+
+def _config_settings(
+    paths: list[Path], depth: int = 0, seen: set[Path] | None = None
+) -> list[tuple[str, str, str]]:
+    """``(name, raw value, file)`` for every setting in *paths* and their includes.
+
+    Names are lower-cased: PostgreSQL's parameter names are case-insensitive.
+    Values are as written, quotes included. Relative includes resolve against
+    the including file's directory.
+    """
+    seen = set() if seen is None else seen
+    out: list[tuple[str, str, str]] = []
+    for path in paths:
+        resolved = path.resolve()
+        if resolved in seen or depth > _MAX_INCLUDE_DEPTH:
+            continue
+        seen.add(resolved)
+        for line in _read(path).splitlines():
+            match = _SETTING_LINE.match(line)
+            if match is None or line.lstrip().startswith("#"):
+                continue
+            name, raw = match.group(1).lower(), match.group(2)
+            if name in ("include", "include_if_exists"):
+                target = path.parent / _unquote(raw)
+                out += _config_settings([target], depth + 1, seen)
+            elif name == "include_dir":
+                included = sorted(
+                    p
+                    for p in (path.parent / _unquote(raw)).glob("*.conf")
+                    if not p.name.startswith(".")
+                )
+                out += _config_settings(included, depth + 1, seen)
+            else:
+                out.append((name, raw, str(path)))
+    return out
+
+
+def _setting(path: Path, name: str) -> str:
+    """The last value *path* gives *name*, or ''."""
+    values = [v for n, v, _w in _config_settings([path]) if n == name]
+    return _unquote(values[-1]) if values else ""
+
+
+def _split(command: str) -> list[str]:
+    try:
+        return shlex.split(command)
+    except ValueError:
+        return command.split()
+
+
+def _server_options(
+    command: str, where: Path, depth: int = 0
+) -> list[tuple[str, str, str]]:
+    """``(name, value, origin)`` for each ``-c name=value`` / ``--name=value``.
+
+    *command* is a server command line or ``pg_ctl`` options, whose ``-o`` /
+    ``--options`` argument is itself a command line for the server.
+    """
+    words = _split(command)
+    out: list[tuple[str, str, str]] = []
+    index = 0
+    while index < len(words):
+        word = words[index]
+        nested: str | None = None
+        assignment: str | None = None
+        if word in ("-c", "-o", "--options") and index + 1 < len(words):
+            index += 1
+            if word == "-c":
+                assignment = words[index]
+            else:
+                nested = words[index]
+        elif word.startswith("--options="):
+            nested = word.removeprefix("--options=")
+        elif word.startswith(("-c", "-o")) and len(word) > 2:
+            if word.startswith("-c"):
+                assignment = word[2:]
+            else:
+                nested = word[2:]
+        elif word.startswith("--") and "=" in word:
+            assignment = word[2:]
+        index += 1
+        if nested is not None and depth < _MAX_INCLUDE_DEPTH:
+            out += _server_options(nested, where, depth + 1)
+        if assignment is not None:
+            name, sep, value = assignment.partition("=")
+            if sep:
+                normalized = name.strip().lower().replace("-", "_")
+                out.append((normalized, value, f"{where} options"))
+    return out
+
+
 class Operations:
     """The five operations, over an injectable command runner."""
 
@@ -202,6 +318,13 @@ class Operations:
         baked helper; this check is on the helper's own authority and reads only
         root-owned configuration, never the request or ``fraises.yaml``.
 
+        It reads every place PostgreSQL takes ``archive_command`` from: the
+        configuration files, the files they ``include`` / ``include_if_exists`` /
+        ``include_dir``, and the server's ``-c`` / ``--name=value`` options
+        (``pg_ctl.conf``'s ``pg_ctl_options`` and the data directory's
+        ``postmaster.opts``, which also name any other ``config_file``).
+        Parameter names are matched as PostgreSQL does, case-insensitively.
+
         Best-effort by construction: a cluster that archives into the stanza through
         a wrapper script that does not name it is not recognised.
         """
@@ -210,25 +333,26 @@ class Operations:
         )
         base = self._etc_root / row.version / row.name
         data = Path(row.datadir)
+        options = [
+            *_server_options(_setting(base / "pg_ctl.conf", "pg_ctl_options"), base),
+            *_server_options(_read(data / "postmaster.opts"), data),
+        ]
         files = [
             base / "postgresql.conf",
             *sorted((base / "conf.d").glob("*.conf")),
             data / "postgresql.conf",
             data / "postgresql.auto.conf",
+            *(Path(value) for name, value, _where in options if name == "config_file"),
         ]
-        for path in files:
-            try:
-                text = path.read_text()
-            except OSError:
-                continue
-            for line in text.splitlines():
-                setting = line.strip()
-                if setting.startswith("archive_command") and stanza.search(setting):
-                    raise HelperError(
-                        f"cluster {self._config.cluster} archives into stanza "
-                        f"{self._config.stanza!r} ({path}): it is that stanza's "
-                        f"source, not a cluster to stop or refresh"
-                    )
+        for name, value, where in [*_config_settings(files), *options]:
+            if name == "archive_command" and (
+                stanza.search(value) or stanza.search(_unquote(value))
+            ):
+                raise HelperError(
+                    f"cluster {self._config.cluster} archives into stanza "
+                    f"{self._config.stanza!r} ({where}): it is that stanza's "
+                    f"source, not a cluster to stop or refresh"
+                )
 
     def _pgbackrest(self, *args: str) -> list[str]:
         return [

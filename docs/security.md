@@ -106,8 +106,20 @@ implementation guards against accidental leakage:
 ## Rate Limiting
 
 The webhook endpoint enforces rate limiting:
-- 10 requests per minute per IP (configurable via `FRAISIER_WEBHOOK_RATE_LIMIT`)
-- Maximum 256 tracked IPs (LRU eviction)
+- 10 requests per minute per client (configurable via `FRAISIER_WEBHOOK_RATE_LIMIT`;
+  the older `FRAISIER_RATE_LIMIT` is read when it is unset)
+- Maximum 256 tracked clients (LRU eviction)
+- A client is the connecting address, unless that address is listed in
+  `FRAISIER_TRUSTED_PROXIES` (comma-separated): then it is the proxy's
+  `X-Real-IP`, else the rightmost `X-Forwarded-For` entry that is not a trusted
+  proxy. Behind the scaffold's nginx, set `FRAISIER_TRUSTED_PROXIES=127.0.0.1`,
+  or every caller shares the proxy's one bucket.
+- A request body larger than `FRAISIER_WEBHOOK_MAX_BODY_BYTES` (default 25 MiB,
+  GitHub's own cap) is refused with `413` before the signature is checked.
+- A push is ignored for a fraise whose `clone_url` names a hosted repository
+  other than the one in the payload.
+- `GET /fraises` needs the same `X-Deployment-Token` as
+  `/api/status/<fraise>/details`.
 
 ## User Separation
 

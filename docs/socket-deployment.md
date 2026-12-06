@@ -64,7 +64,12 @@ finding hosts whose deploy units still run an older fraisier.
 
 ### Security Model
 
-- **Socket permissions**: Owned by web user (www-data), readable/writable by web group
+- **Socket permissions**: Owned by the deploy user, mode `0600`. A group of other
+  users may connect only when `scaffold.deploy_socket_allowed_group` names it
+  (then mode `0660`). See the
+  [deployment guide](deployment-guide.md#who-may-trigger-a-deploy-the-deploy-socket).
+- **Peer check**: `deploy-daemon` reads the connecting process's credentials
+  (`SO_PEERCRED`) and refuses anyone but the deploy user, root and the allowed group
 - **Service isolation**: Runs as deploy user (fraisier_deploy), not web user
 - **Input validation**: Strict JSON schema validation prevents injection attacks
 
@@ -172,19 +177,13 @@ Add webhook configuration to `fraises.yaml`:
 ```yaml
 # Global webhook settings
 webhook:
-  socket_user: www-data
-  socket_group: www-data
   concurrency_mode: reject  # or 'queue'
   max_queue_depth: 10
   deployment_timeout: 3600
 
-# Per-environment overrides
-fraises:
-  myapp:
-    environments:
-      production:
-        webhook:
-          socket_user: nginx  # Override global setting
+# Only if a program other than fraisier must trigger deploys itself:
+scaffold:
+  deploy_socket_allowed_group: www-data
 ```
 
 ## Monitoring
@@ -354,13 +353,14 @@ sudo systemctl restart fraisier-myapp-production-deploy.socket
 ```bash
 # Check socket ownership
 ls -la /run/fraisier/myapp-production/deploy.sock
-# Should be: srw-rw---- www-data www-data
+# By default: srw------- <deploy_user>
+# With scaffold.deploy_socket_allowed_group: srw-rw---- <deploy_user> <group>
 
-# Check if web user is in correct group
-groups www-data
+# Connect as the deploy user (or a member of the allowed group)
+sudo -u <deploy_user> fraisier trigger-deploy myapp production
 
-# Add web user to deploy group if needed
-sudo usermod -a -G deploy www-data
+# The daemon logs a refused peer as "connection from uid=... rejected"
+journalctl -u 'fraisier-myapp-production@*' -n 20
 ```
 
 ### Deployment Timeout

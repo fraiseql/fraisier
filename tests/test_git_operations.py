@@ -15,6 +15,9 @@ from fraisier.git.operations import (
     fetch_and_checkout,
     force_repopulate_worktree,
     get_worktree_sha,
+    previous_deploy_sha,
+    read_deployed_sha,
+    record_deployed_sha,
     verify_worktree_at_sha,
 )
 
@@ -59,9 +62,10 @@ class TestCloneBareRepo:
         clone_url = "git@github.com:org/myapp.git"
 
         with patch("subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=1, stdout="")
             clone_bare_repo(clone_url, bare_repo)
 
-        mock_run.assert_called_once_with(
+        assert mock_run.call_args_list[0] == call(
             ["git", "clone", "--bare", clone_url, str(bare_repo)],
             check=True,
             capture_output=True,
@@ -73,13 +77,99 @@ class TestCloneBareRepo:
         bare_repo.mkdir()
 
         with patch("subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=0, stdout="+a:b\n")
             clone_bare_repo("git@github.com:org/myapp.git", bare_repo)
 
-        mock_run.assert_not_called()
+        assert not any("clone" in c.args[0] for c in mock_run.call_args_list)
+
+    @staticmethod
+    def _upstream(tmp_path):
+        work = tmp_path / "upstream"
+        work.mkdir()
+        for args in (
+            ["init", "-q", "--initial-branch", "main"],
+            [
+                "-c",
+                "user.email=t@example.invalid",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "one",
+            ],
+            ["branch", "release"],
+        ):
+            subprocess.run(["git", *args], cwd=work, check=True, capture_output=True)
+        return work
+
+    def test_a_fresh_clone_fetches_origin_branches(self, tmp_path):
+        bare = tmp_path / "app.git"
+        clone_bare_repo(f"file://{self._upstream(tmp_path)}", bare)
+
+        subprocess.run(["git", "-C", str(bare), "fetch", "-q", "origin"], check=True)
+
+        for branch in ("main", "release"):
+            subprocess.run(
+                ["git", "-C", str(bare), "rev-parse", "--verify", f"origin/{branch}"],
+                check=True,
+                capture_output=True,
+            )
+
+    def test_an_existing_clone_without_a_refspec_gets_one(self, tmp_path):
+        upstream = self._upstream(tmp_path)
+        bare = tmp_path / "app.git"
+        subprocess.run(
+            ["git", "clone", "-q", "--bare", str(upstream), str(bare)], check=True
+        )
+
+        clone_bare_repo(f"file://{upstream}", bare)
+        clone_bare_repo(f"file://{upstream}", bare)
+
+        refspecs = subprocess.run(
+            ["git", "-C", str(bare), "config", "--get-all", "remote.origin.fetch"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.split()
+        assert refspecs == ["+refs/heads/*:refs/remotes/origin/*"]
+
+    def test_an_operators_refspec_is_left_alone(self, tmp_path):
+        upstream = self._upstream(tmp_path)
+        bare = tmp_path / "app.git"
+        subprocess.run(
+            ["git", "clone", "-q", "--bare", str(upstream), str(bare)], check=True
+        )
+        custom = "+refs/heads/main:refs/remotes/origin/main"
+        subprocess.run(
+            ["git", "-C", str(bare), "config", "remote.origin.fetch", custom],
+            check=True,
+        )
+
+        clone_bare_repo(f"file://{upstream}", bare)
+
+        refspecs = subprocess.run(
+            ["git", "-C", str(bare), "config", "--get-all", "remote.origin.fetch"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.split()
+        assert refspecs == [custom]
 
 
 class TestFetchAndCheckout:
     """Test fetch + checkout updates worktree files."""
+
+    @pytest.fixture(autouse=True)
+    def _previous(self):
+        """Which commit counts as previous is previous_deploy_sha's call."""
+        self._previous_patch = patch(
+            "fraisier.git.operations.previous_deploy_sha", return_value="aaa1111"
+        )
+        self._previous_patch.start()
+        yield
+        patch.stopall()
 
     def _mock_run(self, old_sha="aaa1111", new_sha="bbb2222"):
         """Build a side_effect that returns appropriate values per command."""
@@ -171,6 +261,8 @@ class TestFetchAndCheckout:
         """First deploy: worktree has no commits yet."""
         import subprocess
 
+        self._previous_patch.stop()
+
         def side_effect(cmd, **kwargs):
             result = MagicMock()
             result.returncode = 0
@@ -216,7 +308,7 @@ class TestFetchAndCheckout:
         assert reset_call in mock_run.call_args_list
 
     def test_previous_sha_available_for_rollback(self):
-        """The old SHA returned can be used for rollback."""
+        """The old SHA returned is previous_deploy_sha's, for rollback."""
         with patch("subprocess.run", side_effect=self._mock_run()):
             old, new = fetch_and_checkout(self.bare_repo, self.worktree, self.branch)
 
@@ -387,6 +479,16 @@ class TestSelfHealEscalation:
     """fetch_and_checkout heals a stale worktree once, then escalates if the
     same worktree mismatches again within the escalation window."""
 
+    @pytest.fixture(autouse=True)
+    def _previous(self):
+        """Which commit counts as previous is previous_deploy_sha's call."""
+        self._previous_patch = patch(
+            "fraisier.git.operations.previous_deploy_sha", return_value="aaa1111"
+        )
+        self._previous_patch.start()
+        yield
+        patch.stopall()
+
     branch = "main"
 
     def _env(self, tmp_path):
@@ -459,3 +561,55 @@ class TestSelfHealEscalation:
         entry = self._state(bare, wt)
         assert entry["deploys"] == 5
         assert entry["last_heal_deploy"] == 5
+
+
+class TestPreviousDeploySha:
+    """Each environment's previous deploy, in a bare repo several share."""
+
+    @pytest.fixture
+    def repo(self, tmp_path):
+        work = tmp_path / "work"
+        work.mkdir()
+
+        def git(cwd, *args):
+            return subprocess.run(
+                ["git", *args], cwd=cwd, capture_output=True, text=True, check=True
+            ).stdout.strip()
+
+        git(work, "init", "-q", "--initial-branch", "main")
+        git(work, "config", "user.email", "t@example.invalid")
+        git(work, "config", "user.name", "t")
+        shas = []
+        for n in (1, 2):
+            (work / "app.py").write_text(f"v{n}\n")
+            git(work, "add", ".")
+            git(work, "commit", "-q", "-m", f"v{n}")
+            shas.append(git(work, "rev-parse", "HEAD"))
+        bare = tmp_path / "app.git"
+        git(tmp_path, "clone", "-q", "--bare", str(work), str(bare))
+        worktree = tmp_path / "prod"
+        worktree.mkdir()
+        return bare, worktree, shas
+
+    def test_a_recorded_deploy_wins_over_the_shared_head(self, repo):
+        bare, worktree, (v1, _v2) = repo
+        record_deployed_sha(bare, "app", "production", v1)
+
+        assert read_deployed_sha(bare, "app", "production") == v1
+        assert previous_deploy_sha(bare, worktree, "app", "production") == v1
+        assert read_deployed_sha(bare, "app", "staging") is None
+
+    def test_an_unrecorded_worktree_holding_head_falls_back_to_it(self, repo):
+        bare, worktree, (_v1, v2) = repo
+        (worktree / "app.py").write_text("v2\n")  # No shared index exists yet.
+
+        assert previous_deploy_sha(bare, worktree, "app", "production") == v2
+
+    @pytest.mark.parametrize("content", [None, "v1\n"])
+    def test_an_unrecorded_worktree_not_holding_head_has_none(self, repo, content):
+        """Empty (first deploy) or another commit (someone else moved HEAD)."""
+        bare, worktree, _shas = repo
+        if content is not None:
+            (worktree / "app.py").write_text(content)
+
+        assert previous_deploy_sha(bare, worktree, "app", "production") is None

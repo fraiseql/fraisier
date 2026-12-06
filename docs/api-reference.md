@@ -11,28 +11,13 @@ The Fraisier webhook server receives Git provider webhooks and triggers deployme
 
 ### POST /webhook
 
-Receive a webhook from any supported Git provider. The provider is auto-detected from request headers, or can be specified via query parameter.
-
-**Query Parameters:**
-
-| Parameter | Type | Description |
-|-----------|------|-------------|
-| `provider` | string | Force a specific provider (`github`, `gitlab`, `gitea`, `bitbucket`). If omitted, auto-detected from headers. |
-
-**Auto-detection** uses these headers:
-
-| Header | Provider |
-|--------|----------|
-| `X-GitHub-Event` | GitHub |
-| `X-Gitlab-Event` | GitLab |
-| `X-Gitea-Event` | Gitea |
-| `X-Event-Key` | Bitbucket |
+Receive a webhook from the configured Git provider (`FRAISIER_GIT_PROVIDER`, else `git.provider`, else GitHub). The request cannot choose the provider: a `provider` query parameter and the headers below are ignored for that purpose. A body already accepted in the last ten minutes is refused with `409`.
 
 **Signature verification** uses each provider's native mechanism:
 
 - **GitHub**: `X-Hub-Signature-256` (HMAC-SHA256)
 - **GitLab**: `X-Gitlab-Token` (shared secret)
-- **Gitea**: `X-Gitea-Signature` (HMAC-SHA256)
+- **Gitea**: `X-Gitea-Signature` or `X-Gogs-Signature` (HMAC-SHA256); not `X-Hub-Signature-256`
 - **Bitbucket**: IP allowlist or webhook secret
 
 Set the webhook secret via `FRAISIER_WEBHOOK_SECRET` environment variable.
@@ -68,7 +53,7 @@ Possible `status` values:
 
 ### POST /webhook/github
 
-Legacy GitHub-specific endpoint. Redirects internally to `/webhook?provider=github`. Prefer using `/webhook` directly.
+Legacy alias of `/webhook`; the configured provider applies. Prefer using `/webhook` directly.
 
 ---
 
@@ -90,6 +75,8 @@ Health check endpoint for load balancers and monitoring.
 ### GET /fraises
 
 List all fraises configured in `fraises.yaml` with their branch mappings.
+Requires an `X-Deployment-Token` header equal to a webhook secret, as
+`/api/status/{fraise_name}/details` does; `403` otherwise.
 
 **Response** (200):
 

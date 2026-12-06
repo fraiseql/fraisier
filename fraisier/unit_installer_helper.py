@@ -171,6 +171,11 @@ def _judge_sources(
     """
     contents: dict[int, bytes] = {}
     reasons: list[str] = []
+    own_units = {
+        Path(op.dest_path).name
+        for op in manifest.operations
+        if isinstance(op, InstallFileOp)
+    }
     for index, op in enumerate(manifest.operations):
         if not isinstance(op, InstallFileOp):
             continue
@@ -185,7 +190,7 @@ def _judge_sources(
             r
             for r in (
                 check_app_unit_name(name, policy),
-                *validate_unit(name, text, policy),
+                *validate_unit(name, text, policy, own_units=own_units),
             )
             if r is not None
         ]
@@ -611,12 +616,14 @@ def _serve_connection(
     if resolved is None:
         resolved = _resolve_allowlist(allowlist)
     if expected_uid is None:
-        logger.warning(
-            "SO_PEERCRED check disabled: --deploy-uid not provided. "
-            "Re-render this helper's unit with v0.29 scaffold-install."
-        )
-        _handle_manifest(
-            conn, allowlist=allowlist, resolved=resolved, lock_path=lock_path
+        # A root helper with no deploy uid to check against serves nobody.
+        logger.error("Refusing connection: no --deploy-user/--deploy-uid to check")
+        conn.sendall(
+            render_response(
+                "rejected",
+                reason="peer credentials cannot be checked: the helper unit names "
+                "no --deploy-user that exists on this host",
+            )
         )
         return
     try:

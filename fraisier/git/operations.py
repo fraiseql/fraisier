@@ -7,13 +7,12 @@ deployment path.
 
 import json
 import logging
+import os
 import subprocess
-from typing import TYPE_CHECKING
+import tempfile
+from pathlib import Path
 
 from fraisier.errors import DeploymentError
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 logger = logging.getLogger("fraisier")
 
@@ -71,6 +70,111 @@ def get_worktree_sha(worktree: Path, bare_repo: Path | None = None) -> str | Non
     return None
 
 
+#: Where each environment's last deployed commit is recorded, in the bare repo
+#: the environments share. Its HEAD moves with every environment's deploy, so it
+#: is not any one environment's "previous deploy"; these refs are. A ref also
+#: keeps the commit reachable, so ``git gc`` cannot take a rollback target away.
+DEPLOYED_REF_PREFIX = "refs/fraisier/deployed"
+
+
+def deployed_ref(fraise: str, environment: str) -> str:
+    """The ref recording what *environment* of *fraise* last deployed."""
+    return f"{DEPLOYED_REF_PREFIX}/{fraise}/{environment}"
+
+
+def read_deployed_sha(bare_repo: Path, fraise: str, environment: str) -> str | None:
+    """The commit *environment* last deployed or rolled back to; None if unrecorded."""
+    try:
+        result = subprocess.run(
+            [
+                "git",
+                f"--git-dir={bare_repo}",
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                f"{deployed_ref(fraise, environment)}^{{commit}}",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError, subprocess.CalledProcessError:
+        return None
+    sha = result.stdout.strip()
+    return sha if result.returncode == 0 and sha else None
+
+
+def record_deployed_sha(
+    bare_repo: Path, fraise: str, environment: str, revision: str
+) -> None:
+    """Record *revision* as what *environment* now runs.
+
+    Raises ``subprocess.CalledProcessError`` when git cannot resolve or write
+    it; the caller decides how loud that is.
+    """
+    sha = subprocess.run(
+        [
+            "git",
+            f"--git-dir={bare_repo}",
+            "rev-parse",
+            "--verify",
+            f"{revision}^{{commit}}",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    subprocess.run(
+        [
+            "git",
+            f"--git-dir={bare_repo}",
+            "update-ref",
+            deployed_ref(fraise, environment),
+            sha,
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+
+def head_if_worktree_holds_it(bare_repo: Path, worktree: Path) -> str | None:
+    """The bare repo's HEAD, only if *worktree*'s tracked files are that commit.
+
+    For an environment deployed before its commit was recorded: the shared HEAD
+    is its previous deploy only when its own tree says so. Another environment
+    deployed since, or nothing deployed yet (a fresh clone's default branch),
+    and this is None.
+
+    Compared through a throwaway index read from HEAD, so neither the shared
+    index (the last checkout of *any* environment) nor its stat cache decides.
+    """
+    sha = get_worktree_sha(worktree, bare_repo=bare_repo)
+    if sha is None or not worktree.is_dir():
+        return None
+    with tempfile.TemporaryDirectory(prefix="fraisier-index-") as scratch:
+        env = {**os.environ, "GIT_INDEX_FILE": str(Path(scratch) / "index")}
+        git = ["git", f"--git-dir={bare_repo}", f"--work-tree={worktree}"]
+        try:
+            subprocess.run(
+                [*git, "read-tree", sha],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            result = subprocess.run(
+                [*git, "diff", "--quiet", sha, "--"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        except OSError, subprocess.CalledProcessError:
+            return None
+    return sha if result.returncode == 0 else None
+
+
 def get_commit_timestamp(git_dir: Path, sha: str) -> str | None:
     """Get the author date for a commit as ISO string (YYYY-MM-DD HH:MM:SS ±HHMM).
 
@@ -94,28 +198,87 @@ def get_commit_timestamp(git_dir: Path, sha: str) -> str | None:
         return None
 
 
-def clone_bare_repo(clone_url: str, bare_repo: Path) -> None:
-    """Clone a bare repo if it doesn't already exist."""
-    if bare_repo.exists():
-        return
+#: Where ``fetch origin`` puts the remote's branches, so that ``origin/<branch>``
+#: names them. ``git clone --bare`` sets no fetch refspec at all.
+ORIGIN_FETCH_REFSPEC = "+refs/heads/*:refs/remotes/origin/*"
 
+
+def clone_bare_repo(clone_url: str, bare_repo: Path) -> None:
+    """Clone a bare repo if it doesn't already exist, ready to fetch branches.
+
+    A bare clone copies the branches as its own ``refs/heads/*`` and configures
+    no fetch refspec, so ``git fetch origin`` would update nothing and
+    ``origin/<branch>`` would never exist. The standard refspec is added to a
+    new clone, and to an existing one that has none (one cloned by an earlier
+    fraisier); a refspec an operator configured is left alone.
+    """
+    if not bare_repo.exists():
+        subprocess.run(
+            ["git", "clone", "--bare", clone_url, str(bare_repo)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    configured = subprocess.run(
+        ["git", "-C", str(bare_repo), "config", "--get-all", "remote.origin.fetch"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if configured.returncode == 0 and configured.stdout.strip():
+        return
     subprocess.run(
-        ["git", "clone", "--bare", clone_url, str(bare_repo)],
+        [
+            "git",
+            "-C",
+            str(bare_repo),
+            "config",
+            "--add",
+            "remote.origin.fetch",
+            ORIGIN_FETCH_REFSPEC,
+        ],
         check=True,
         capture_output=True,
         text=True,
     )
 
 
+def previous_deploy_sha(
+    bare_repo: Path,
+    worktree: Path,
+    fraise: str | None = None,
+    environment: str | None = None,
+) -> str | None:
+    """The commit a failed deploy of this environment may roll back to.
+
+    Its own recorded deploy (:func:`record_deployed_sha`). The bare repo's HEAD
+    is shared by every environment of the fraise and moves with each of their
+    deploys, so it counts only for an environment deployed before its commit was
+    recorded, and only while its worktree still holds that commit. None on a
+    first deploy: the clone's default branch was never deployed here.
+    """
+    if fraise is not None and environment is not None:
+        recorded = read_deployed_sha(bare_repo, fraise, environment)
+        if recorded is not None:
+            return recorded
+    return head_if_worktree_holds_it(bare_repo, worktree)
+
+
 def fetch_and_checkout(
-    bare_repo: Path, worktree: Path, branch: str
+    bare_repo: Path,
+    worktree: Path,
+    branch: str,
+    *,
+    fraise: str | None = None,
+    environment: str | None = None,
 ) -> tuple[str | None, str]:
     """Fetch from origin and checkout into worktree.
 
-    Returns (old_sha, new_sha). old_sha is None on first deploy.
-    The old_sha can be used for rollback.
+    Returns (old_sha, new_sha). old_sha is what this environment ran before,
+    the rollback target (see :func:`previous_deploy_sha`); None when there is
+    none, as on a first deploy.
     """
-    old_sha = get_worktree_sha(worktree, bare_repo=bare_repo)
+    old_sha = previous_deploy_sha(bare_repo, worktree, fraise, environment)
 
     # Fetch latest from origin
     subprocess.run(

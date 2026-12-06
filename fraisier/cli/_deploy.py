@@ -74,10 +74,63 @@ def _emit_result(payload: dict[str, object]) -> None:
     _write_to_accepted_connection(result_json)
 
 
+def _peer_of_stdin() -> bytes | None:
+    """``SO_PEERCRED`` of the connection on fd 0, or None when fd 0 is no socket."""
+    import socket
+    import stat
+
+    from fraisier._peer_creds import _UCRED_SIZE
+
+    try:
+        if not stat.S_ISSOCK(os.fstat(0).st_mode):
+            return None
+    except OSError:
+        return None
+    with socket.socket(fileno=os.dup(0)) as conn:
+        return conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, _UCRED_SIZE)
+
+
+def _refuse_a_stranger(allowed_group: str | None) -> None:
+    """Exit unless the socket's peer is the deploy user, root or *allowed_group*.
+
+    The daemon runs as the deploy user, so that is its own uid. The pipe form
+    (no socket on fd 0) is a local invocation and is not checked.
+    """
+    import struct
+
+    from fraisier._peer_creds import _UCRED_FORMAT, PeerCreds, peer_may_deploy
+
+    raw = _peer_of_stdin()
+    if raw is None:
+        return
+    pid, uid, gid = struct.unpack(_UCRED_FORMAT, raw)
+    creds = PeerCreds(pid=pid, uid=uid, gid=gid)
+    if peer_may_deploy(creds, deploy_uid=os.getuid(), allowed_group=allowed_group):
+        return
+    reason = (
+        f"connection from uid={uid} (pid={pid}) rejected: only the deploy user"
+        + (f" and group {allowed_group}" if allowed_group else "")
+        + " may trigger a deploy"
+    )
+    _emit_result(_failure_result(reason))
+    console.print(f"[red]Error:[/red] {reason}")
+    raise SystemExit(1)
+
+
 @main.command()
 @click.option("--project", required=True, help="Project name to deploy")
+@click.option(
+    "--allowed-group",
+    default=None,
+    help="A group whose members may also connect "
+    "(scaffold.deploy_socket_allowed_group)",
+)
 @click.pass_context
-def deploy_daemon(ctx: click.Context, project: str) -> None:  # noqa: ARG001
+def deploy_daemon(
+    ctx: click.Context,  # noqa: ARG001
+    project: str,
+    allowed_group: str | None,
+) -> None:
     """Run deployment daemon that reads JSON from stdin.
 
     This command reads a JSON deployment request from stdin and executes
@@ -91,6 +144,8 @@ def deploy_daemon(ctx: click.Context, project: str) -> None:  # noqa: ARG001
     import sys
 
     from fraisier.daemon import execute_deployment_request, parse_deployment_request
+
+    _refuse_a_stranger(allowed_group)
 
     # Read JSON from stdin. Every terminating path below reports a result on
     # the connection first — a caller that asked for an outcome gets one, and

@@ -205,9 +205,20 @@ def build_policy(
         directories=frozenset(seen.directories),
     )
 
+    # The units an activating directive may name: everything this render and
+    # the app install, granted or not.
+    own_units = (
+        set(candidates)
+        | set(app_units)
+        | {
+            posixpath.basename(dest)
+            for dest in operator_only
+            if posixpath.dirname(dest) == SYSTEMD_DIR
+        }
+    )
     granted: dict[str, UnitGrant] = {}
     for name, (grant, text) in sorted(candidates.items()):
-        refusals = validate_unit(name, text, policy)
+        refusals = validate_unit(name, text, policy, own_units=own_units)
         if refusals:
             operator_only[f"{SYSTEMD_DIR}/{name}"] = grant.source
             reasons = "; ".join(str(r) for r in refusals)
@@ -223,7 +234,7 @@ def build_policy(
             r
             for r in (
                 check_app_unit_name(name, policy),
-                *validate_unit(name, text, policy),
+                *validate_unit(name, text, policy, own_units=own_units),
             )
             if r is not None
         ]

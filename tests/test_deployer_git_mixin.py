@@ -106,6 +106,8 @@ class TestETLDeployerBareRepo:
             Path("/tmp/repos/pipeline.git"),
             Path("/var/etl"),
             "main",
+            fraise="pipeline",
+            environment=deployer.environment,
         )
         assert result.success is True
         assert result.status == DeploymentStatus.SUCCESS

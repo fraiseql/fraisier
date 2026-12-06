@@ -79,7 +79,8 @@ ls -la /run/fraisier/*/deploy.sock
 
 # Test socket permissions
 stat /run/fraisier/*/deploy.sock
-# Expected: srw-rw---- root www-data
+# Expected: srw------- <deploy_user>
+# (srw-rw---- <deploy_user> <group> with scaffold.deploy_socket_allowed_group)
 
 # Test socket activation
 fraisier trigger-deploy myapp development
@@ -288,9 +289,9 @@ sudo systemctl restart fraisier-*-deploy.socket
 # Check socket ownership
 ls -la /run/fraisier/*/deploy.sock
 
-# Fix permissions
-sudo chown www-data:www-data /run/fraisier/*/deploy.sock
-sudo chmod 660 /run/fraisier/*/deploy.sock
+# Ownership comes from the socket unit: fix fraises.yaml
+# (scaffold.deploy_socket_allowed_group) and re-run scaffold + scaffold-install
+# rather than chown-ing the socket, which the next activation undoes.
 ```
 
 **Service fails to start:**

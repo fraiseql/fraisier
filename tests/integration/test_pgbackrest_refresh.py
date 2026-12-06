@@ -344,3 +344,70 @@ def test_a_missing_backup_is_refused_before_anything_is_stopped(
 
     service.stop.assert_not_called()
     assert lab.cluster_status("staging") == before
+
+
+#: Every row of the round-trip table, in order, as one digest.
+_DIGEST = "select md5(string_agg(e::text, ',' order by e.pk_event)) from tb_event e"
+
+
+def test_a_backup_restores_to_an_instant_with_exactly_that_instants_data(
+    lab: labmod.Lab, tmp_path: Path
+) -> None:
+    """A backup, then a restore to a point in time, checked row for row.
+
+    Production gets a few thousand rows and a full backup; more changes follow,
+    and the instant between them is recorded. The helper's own stop, restore and
+    start bring staging back to that instant: its data must be what production
+    held then (same digest over every row), and not what came after.
+    """
+    lab.psql(
+        5432,
+        "app",
+        "create table tb_event (pk_event bigint primary key, payload text);"
+        "insert into tb_event select n, md5(n::text) from generate_series(1, 5000) n;",
+    )
+    lab.psql(5432, "postgres", "select pg_switch_wal()")
+    lab.sh("su postgres -c 'pgbackrest --stanza=main --type=full backup'")
+    label = lab.sh(
+        "su postgres -c 'pgbackrest --stanza=main --repo=1 info --output=json' "
+        '| grep -o \'"label":"[^"]*"\' | tail -1 | cut -d\'"\' -f4'
+    ).stdout.strip()
+    lab.psql(5432, "app", "update tb_event set payload = 'kept' where pk_event <= 10")
+    expected = lab.psql(5432, "app", _DIGEST)
+    instant = lab.psql(
+        5432,
+        "postgres",
+        "select to_char(clock_timestamp() at time zone 'UTC', "
+        "'YYYY-MM-DD HH24:MI:SS.US') || '+00'",
+    )
+    lab.sh("sleep 1")
+    lab.psql(
+        5432,
+        "app",
+        "delete from tb_event where pk_event > 4000;"
+        "update tb_event set payload = 'after' where pk_event <= 10;",
+    )
+    lab.psql(5432, "postgres", "select pg_switch_wal()")
+    later = lab.psql(5432, "app", _DIGEST)
+    assert later != expected
+
+    operations = helper.Operations(
+        helper.HelperConfig(
+            stanza="main",
+            repo=1,
+            version="18",
+            name="staging",
+            target=instant,
+            timeout_seconds=900,
+        ),
+        run=lab.run,
+        is_dir=lab.is_dir,
+        etc_root=lab.copy_etc_postgresql(tmp_path),
+    )
+    for request in (Request("stop"), Request("restore", label), Request("start")):
+        reply = operations.handle(request)
+        assert reply["ok"], (request, reply)
+
+    assert lab.psql(5433, "app", _DIGEST) == expected
+    assert lab.psql(5433, "app", "select count(*) from tb_event") == "5000"
+    assert lab.psql(5433, "postgres", "select pg_is_in_recovery()") == "f"

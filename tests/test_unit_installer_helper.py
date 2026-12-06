@@ -138,6 +138,31 @@ def test_serve_connection_rejects_wrong_uid_peer(tmp_path: Path) -> None:
     assert "peer" in response["reason"].lower()
 
 
+def test_serve_connection_refuses_without_a_deploy_uid(tmp_path: Path) -> None:
+    """No deploy uid to check against: the root helper installs nothing."""
+    src_dir, dest_dir = _seed_layout(tmp_path)
+    source = src_dir / "foo.timer"
+    source.write_text("[Unit]\n")
+    op = InstallFileOp(
+        source_path=str(source),
+        dest_path=str(dest_dir / "foo.timer"),
+        mode="0644",
+    )
+    manifest = Manifest(version=1, deploy_id="t", operations=(op,))
+    server, client = _socket_pair()
+    client.sendall(serialize_manifest(manifest))
+    client.shutdown(socket.SHUT_WR)
+    _serve_connection(
+        server,
+        expected_uid=None,
+        allowlist=_allowlist_for(src_dir, dest_dir),
+    )
+    response = _recv_json(client)
+    assert response["status"] == "rejected"
+    assert "deploy-user" in response["reason"]
+    assert not (dest_dir / "foo.timer").exists()
+
+
 def test_serve_connection_with_matching_uid_dispatches(tmp_path: Path) -> None:
     """When peer UID matches, the manifest is processed end-to-end."""
     src_dir, dest_dir = _seed_layout(tmp_path)

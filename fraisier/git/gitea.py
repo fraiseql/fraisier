@@ -28,12 +28,9 @@ class GiteaProvider(GitProvider):
 
     def _verify_signature(self, payload: bytes, headers: dict[str, str]) -> bool:
         """Verify Gitea webhook signature using HMAC-SHA256."""
-        # Gitea supports multiple signature headers
-        signature = (
-            headers.get("x-gitea-signature")
-            or headers.get("x-gogs-signature")
-            or headers.get("x-hub-signature-256")  # GitHub-compatible mode
-        )
+        # Gitea's own header, or the Gogs one it also sends. Not GitHub's
+        # x-hub-signature-256: a delivery is judged by its provider's header.
+        signature = headers.get("x-gitea-signature") or headers.get("x-gogs-signature")
 
         if not signature:
             return False

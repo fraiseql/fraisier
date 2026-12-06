@@ -41,7 +41,9 @@ export FRAISIER_WEBHOOK_SECRET="your-secret-here"
 | Gitea | `X-Gitea-Event` | HMAC-SHA256 via `X-Gitea-Signature` |
 | Bitbucket | `X-Event-Key` | IP allowlist or secret |
 
-The provider is auto-detected from request headers. You can also force it with a query parameter: `/webhook?provider=gitlab`.
+The provider is the host's: `FRAISIER_GIT_PROVIDER`, else `git.provider` in `fraises.yaml`, else GitHub. A request cannot choose it: provider headers and a `?provider=` query parameter are ignored, and each provider accepts only its own signature header.
+
+A body accepted once is refused with `409 replay_rejected` for ten minutes, whatever delivery id it carries: the delivery id is outside the signature, the body is not. A body answered `503` (the webhook is draining for a self-upgrade) is not remembered, so its retry goes through.
 
 ---
 
@@ -53,8 +55,8 @@ Main endpoint. Receives webhooks from any supported provider.
 
 **Flow:**
 
-1. Auto-detect provider from headers (or `?provider=` query param)
-2. Verify webhook signature using `FRAISIER_WEBHOOK_SECRET`
+1. Verify the webhook signature for the configured provider using `FRAISIER_WEBHOOK_SECRET`
+2. Refuse a body already accepted (`409`)
 3. Parse the event (push, ping, etc.)
 4. Record event in the Fraisier database
 5. If it's a push to a mapped branch, trigger deployment in background
@@ -74,7 +76,7 @@ Main endpoint. Receives webhooks from any supported provider.
 
 ### POST /webhook/github
 
-Legacy endpoint for GitHub. Internally redirects to `/webhook?provider=github`.
+Legacy alias of `/webhook`; the configured provider applies.
 
 ### GET /health
 
@@ -82,7 +84,8 @@ Returns `{"status": "healthy", "service": "fraisier-webhook"}`.
 
 ### GET /fraises
 
-Lists configured fraises and branch mappings.
+Lists configured fraises and branch mappings. Needs an `X-Deployment-Token`
+header equal to a webhook secret (`403` otherwise).
 
 ### GET /providers
 
@@ -99,8 +102,11 @@ Lists supported Git providers and the currently configured one.
 | `FRAISIER_HOST` | `0.0.0.0` | Listen address |
 | `FRAISIER_PORT` | `8080` | Listen port |
 | `FRAISIER_WEBHOOK_SECRET` | — | Shared secret for signature verification |
-| `FRAISIER_GIT_PROVIDER` | `github` | Default provider (used when auto-detection fails) |
+| `FRAISIER_GIT_PROVIDER` | `github` | The provider whose signatures are accepted (overrides `git.provider`) |
 | `FRAISIER_GIT_URL` | — | Base URL for self-hosted Git instances |
+| `FRAISIER_WEBHOOK_RATE_LIMIT` | `10` | Requests per minute per client |
+| `FRAISIER_TRUSTED_PROXIES` | — | Comma-separated proxy addresses whose `X-Real-IP` / `X-Forwarded-For` name the client |
+| `FRAISIER_WEBHOOK_MAX_BODY_BYTES` | `26214400` | Larger request bodies are refused with `413` |
 
 ### fraises.yaml Git Section
 
@@ -161,7 +167,7 @@ When a push to `main` is received, Fraisier deploys `my_api` to `production`.
 ### Bitbucket
 
 1. Go to your repository **Settings > Webhooks > Add webhook**
-2. **URL**: `https://your-server:8080/webhook?provider=bitbucket`
+2. **URL**: `https://your-server:8080/webhook` (with `git.provider: bitbucket`)
 3. **Triggers**: Select "Repository push"
 
 ---
@@ -195,9 +201,9 @@ fraisier webhooks --limit 50
 - GitHub: the secret goes in the webhook config, not as a header
 - GitLab: uses `X-Gitlab-Token` header (plain comparison, not HMAC)
 
-### Provider Not Detected
+### Wrong Provider
 
-Add `?provider=github` (or `gitlab`, `gitea`, `bitbucket`) to the webhook URL to skip auto-detection.
+Set `git.provider` in `fraises.yaml` (or `FRAISIER_GIT_PROVIDER`) to `github`, `gitlab`, `gitea` or `bitbucket`. The request's headers and query string do not choose it.
 
 ---
 

@@ -8,7 +8,7 @@ Documentation=https://fraisier.readthedocs.io/en/latest/socket-deployment.html
 Type=simple
 User={{ scaffold.deploy_user }}
 WorkingDirectory=/home/{{ scaffold.deploy_user }}
-ExecStart=/home/{{ scaffold.deploy_user }}/.local/bin/fraisier deploy-daemon --project={{ fraise_name }}
+ExecStart=/home/{{ scaffold.deploy_user }}/.local/bin/fraisier deploy-daemon --project={{ fraise_name }}{% if scaffold.deploy_socket_allowed_group %} --allowed-group={{ scaffold.deploy_socket_allowed_group }}{% endif %}
 StandardInput=socket
 StandardOutput=journal
 StandardError=journal

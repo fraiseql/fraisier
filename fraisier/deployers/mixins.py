@@ -21,6 +21,8 @@ from fraisier.git.operations import (
     clone_bare_repo,
     fetch_and_checkout,
     get_worktree_sha,
+    read_deployed_sha,
+    record_deployed_sha,
 )
 from fraisier.status import DeploymentStatusFile, current_owner, write_status
 from fraisier.timeout import derived_timeout
@@ -145,19 +147,57 @@ class GitDeployMixin(StatusRecordMixin):
             self.bare_repo = Path(repos_base) / f"{self.fraise_name}.git"
         self.lock_timeout = config.get("lock_timeout", 300)
         self._previous_sha: str | None = None
+        self._pulled_sha: str | None = None
         install_config = config.get("install", {})
         self.install_command: list[str] | None = install_config.get("command")
         self.install_user: str | None = install_config.get("user")
         self._init_notifications(config)
 
     def get_current_version(self) -> str | None:
-        """Get currently deployed git commit from worktree."""
+        """Get this environment's deployed git commit."""
         if not self.app_path:
             return None
-        # Pass the bare repo: the worktree has no .git in fraisier's
-        # deploy model, so the in-worktree read always fails (#321).
-        sha = get_worktree_sha(Path(self.app_path), bare_repo=self.bare_repo)
+        sha = self._recorded_sha()
+        if sha is None:
+            # Pass the bare repo: the worktree has no .git in fraisier's
+            # deploy model, so the in-worktree read always fails (#321).
+            sha = get_worktree_sha(Path(self.app_path), bare_repo=self.bare_repo)
         return sha[:8] if sha else None
+
+    def _recorded_sha(self) -> str | None:
+        """What this environment last deployed, as recorded for it alone."""
+        return read_deployed_sha(self.bare_repo, self.fraise_name, self.environment)
+
+    def _write_status(self, state: str, **kwargs: Any) -> None:
+        """Write the status file, and record what this environment now runs.
+
+        ``success`` records the commit this deploy pulled; ``rolled_back`` the
+        commit it went back to. That record, not the shared HEAD, is the next
+        failed deploy's rollback target.
+        """
+        super()._write_status(state, **kwargs)
+        target = (
+            self._pulled_sha
+            if state == "success"
+            else kwargs.get("commit_sha")
+            if state == "rolled_back"
+            else None
+        )
+        if not target:
+            return
+        try:
+            record_deployed_sha(
+                self.bare_repo, self.fraise_name, self.environment, target
+            )
+        except (subprocess.CalledProcessError, OSError) as exc:
+            logger.warning(
+                "Could not record %s as the deployed commit of %s/%s; its next "
+                "failed deploy will not roll back: %s",
+                target[:8],
+                self.fraise_name,
+                self.environment,
+                getattr(exc, "stderr", None) or exc,
+            )
 
     def get_latest_version(self) -> str | None:
         """Get latest git commit from remote via bare repo."""
@@ -185,7 +225,8 @@ class GitDeployMixin(StatusRecordMixin):
     def _git_pull(self) -> tuple[str | None, str]:
         """Clone bare repo if needed, then fetch + checkout.
 
-        Returns (old_sha, new_sha).
+        Returns (old_sha, new_sha): *old_sha* is this environment's last
+        deploy (see :func:`previous_deploy_sha`), None if there is none.
         """
         if self.clone_url:
             clone_bare_repo(self.clone_url, self.bare_repo)
@@ -193,9 +234,14 @@ class GitDeployMixin(StatusRecordMixin):
             "app_path must be set before calling _git_pull"
         )
         old_sha, new_sha = fetch_and_checkout(
-            self.bare_repo, Path(self.app_path), self.branch
+            self.bare_repo,
+            Path(self.app_path),
+            self.branch,
+            fraise=self.fraise_name,
+            environment=self.environment,
         )
         self._previous_sha = old_sha
+        self._pulled_sha = new_sha
         return old_sha, new_sha
 
     def _install_dependencies(self) -> None:

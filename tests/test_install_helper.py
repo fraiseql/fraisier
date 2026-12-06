@@ -314,7 +314,11 @@ class TestMainConnectionErrorLogging:
             # satisfy it, but a bare `pytest` leaves argv[1:] empty and main()
             # exits 1 before reaching the accept loop. The sibling tests in
             # TestMain patch argv for the same reason.
-            patch("sys.argv", ["fraisier-install-helper", "uv", "sync", "--frozen"]),
+            patch(
+                "sys.argv",
+                ["fraisier-install-helper", "--deploy-uid", "1000", "uv", "sync"],
+            ),
+            patch.object(install_helper, "check_peer_creds"),
             patch.dict("os.environ", {"LISTEN_FDS": "1"}, clear=False),
             patch.object(install_helper.socket, "fromfd", return_value=fake_sock),
             patch.object(install_helper, "_handle_connection", side_effect=boom),
@@ -336,6 +340,22 @@ class TestMainConnectionErrorLogging:
 
 class TestServeConnectionEnforcesPeerCreds:
     """``_serve_connection`` runs ``check_peer_creds`` before dispatching."""
+
+    def test_refuses_without_a_deploy_uid(self):
+        server, client = _make_socket_pair()
+        client.sendall(b"{}\n")
+        client.shutdown(_socket.SHUT_WR)
+        with patch("fraisier.install_helper.subprocess.run") as run:
+            _serve_connection(
+                server,
+                expected_uid=None,
+                allowed_command=["uv", "sync", "--frozen"],
+            )
+        data = _recv_json(client)
+        client.close()
+        run.assert_not_called()
+        assert data["ok"] is False
+        assert "deploy-user" in data["error"]
 
     def test_rejects_non_matching_uid(self):
         import os

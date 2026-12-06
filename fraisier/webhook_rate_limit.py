@@ -13,7 +13,24 @@ from collections import OrderedDict
 from fraisier._env import get_int_env
 
 _MAX_TRACKED_IPS = 256
-_RATE_LIMIT = get_int_env("FRAISIER_WEBHOOK_RATE_LIMIT", default=10, min_value=1)
+
+
+def configured_rate_limit() -> int:
+    """Requests per minute per client: ``FRAISIER_WEBHOOK_RATE_LIMIT``.
+
+    ``FRAISIER_RATE_LIMIT``, which the server used to validate without the
+    limiter ever reading it, is honoured when the documented name is unset.
+    """
+    name = (
+        "FRAISIER_WEBHOOK_RATE_LIMIT"
+        if os.getenv("FRAISIER_WEBHOOK_RATE_LIMIT") is not None
+        or os.getenv("FRAISIER_RATE_LIMIT") is None
+        else "FRAISIER_RATE_LIMIT"
+    )
+    return get_int_env(name, default=10, min_value=1)
+
+
+_RATE_LIMIT = configured_rate_limit()
 _request_times: OrderedDict[str, list[float]] = OrderedDict()
 
 # Trusted proxy IPs whose X-Forwarded-For header we honour
@@ -30,8 +47,9 @@ def get_client_ip(
 ) -> str:
     """Extract the real client IP, respecting trusted proxy headers.
 
-    When *remote_addr* is a trusted proxy, the rightmost non-proxy IP
-    from ``X-Forwarded-For`` (or ``X-Real-IP``) is used instead.
+    When *remote_addr* is a trusted proxy, its ``X-Real-IP`` is used, else the
+    rightmost ``X-Forwarded-For`` entry that is not a trusted proxy: entries
+    to its left were written by the client, which may write anything there.
     """
     proxies = trusted_proxies if trusted_proxies is not None else _TRUSTED_PROXIES
     if not proxies or remote_addr not in proxies or not headers:
@@ -42,10 +60,14 @@ def get_client_ip(
     if real_ip:
         return real_ip.strip()
 
-    # X-Forwarded-For: client, proxy1, proxy2 — take the leftmost
+    # X-Forwarded-For: client, proxy1, proxy2 — each proxy appends the peer
+    # it saw, so walk back from the right past the proxies we trust.
     xff = headers.get("x-forwarded-for")
     if xff:
-        return xff.split(",")[0].strip()
+        hops = [h.strip() for h in xff.split(",") if h.strip()]
+        for hop in reversed(hops):
+            if hop not in proxies:
+                return hop
 
     return remote_addr
 

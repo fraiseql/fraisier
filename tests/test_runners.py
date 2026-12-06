@@ -534,7 +534,35 @@ class TestSSHRunnerSudo:
         assert "cd" in remote
         assert "/opt/app" in remote
 
-    def test_upload_sudo_uses_temp_path(self, tmp_path):
+    def test_upload_sudo_stages_in_a_private_directory(self, tmp_path):
+        """Not a fixed /tmp name another user could create first (mktemp -d)."""
+        runner = SSHRunner(host="h", user="u", use_sudo=True)
+        local_file = tmp_path / "fraises.yaml"
+        local_file.write_text("name: test\n")
+        staging = "/tmp/.fraisier-upload-Ab3dE6gH9k"
+
+        with patch("subprocess.run") as mock_run:
+            mock_run.return_value = subprocess.CompletedProcess(
+                args=[], returncode=0, stdout=f"{staging}\n", stderr=""
+            )
+            runner.upload(local_file, "/opt/fraisier/fraises.yaml")
+
+        calls = [c[0][0] for c in mock_run.call_args_list]
+        # First: mktemp -d as the SSH user, without sudo.
+        assert calls[0][0] == "ssh"
+        assert "mktemp -d" in calls[0][-1]
+        assert "sudo" not in calls[0][-1]
+        # Then: scp into that directory, never to a fixed /tmp name.
+        assert calls[1][0] == "scp"
+        assert f"u@h:{staging}/fraises.yaml" in calls[1]
+        assert not any("/tmp/.fraisier-upload-fraises.yaml" in str(a) for a in calls[1])
+        # Then: sudo mv to the final path, and the directory is removed.
+        assert "sudo sh -c" in calls[2][-1]
+        assert "mv" in calls[2][-1]
+        assert "/opt/fraisier/fraises.yaml" in calls[2][-1]
+        assert calls[3][-1] == f"rm -rf {staging}"
+
+    def test_upload_sudo_refuses_without_a_private_directory(self, tmp_path):
         runner = SSHRunner(host="h", user="u", use_sudo=True)
         local_file = tmp_path / "fraises.yaml"
         local_file.write_text("name: test\n")
@@ -543,19 +571,10 @@ class TestSSHRunnerSudo:
             mock_run.return_value = subprocess.CompletedProcess(
                 args=[], returncode=0, stdout="", stderr=""
             )
-            runner.upload(local_file, "/opt/fraisier/fraises.yaml")
+            with pytest.raises(subprocess.CalledProcessError):
+                runner.upload(local_file, "/opt/fraisier/fraises.yaml")
 
-        # First call: scp to temp path
-        scp_call = mock_run.call_args_list[0][0][0]
-        assert scp_call[0] == "scp"
-        assert any("/tmp/.fraisier-upload-fraises.yaml" in str(a) for a in scp_call)
-        # Second call: sudo mv to final path
-        mv_call = mock_run.call_args_list[1][0][0]
-        assert mv_call[0] == "ssh"
-        remote_cmd = mv_call[-1]
-        assert "sudo sh -c" in remote_cmd
-        assert "mv" in remote_cmd
-        assert "/opt/fraisier/fraises.yaml" in remote_cmd
+        assert mock_run.call_count == 1  # Nothing was copied anywhere.
 
     def test_upload_no_sudo_scps_directly(self, tmp_path):
         runner = SSHRunner(host="h", user="u", use_sudo=False)
@@ -658,12 +677,12 @@ class TestSSHRunnerSudoPassword:
 
         with patch("subprocess.run") as mock_run:
             mock_run.return_value = subprocess.CompletedProcess(
-                args=[], returncode=0, stdout="", stderr=""
+                args=[], returncode=0, stdout="/tmp/.fraisier-upload-x1\n", stderr=""
             )
             runner.upload(local_file, "/opt/fraisier/fraises.yaml")
 
-        # The mv call (second call) carries the password ahead of the env
-        mv_call = mock_run.call_args_list[1]
+        # The mv call (after mktemp and scp) carries the password ahead of the env
+        mv_call = mock_run.call_args_list[2]
         assert "/opt/fraisier/fraises.yaml" in mv_call[0][0][-1]
         kwargs = mv_call[1]
         assert kwargs["input"].startswith("secret\n__FRAISIER_ENV__\n")

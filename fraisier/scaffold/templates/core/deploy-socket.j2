@@ -4,9 +4,16 @@ Documentation=https://fraisier.readthedocs.io/en/latest/socket-deployment.html
 
 [Socket]
 ListenStream=/run/fraisier/{{ socket_stem }}/deploy.sock
-SocketUser={{ scaffold.socket_user|default('www-data') }}
-SocketGroup={{ scaffold.socket_group|default('www-data') }}
+{# The deploy user alone, unless the operator named a group that may also
+   trigger deploys (scaffold.deploy_socket_allowed_group). The daemon checks
+   the connecting process against the same rule (SO_PEERCRED). #}
+SocketUser={{ scaffold.deploy_user }}
+{% if scaffold.deploy_socket_allowed_group %}
+SocketGroup={{ scaffold.deploy_socket_allowed_group }}
 SocketMode=0660
+{% else %}
+SocketMode=0600
+{% endif %}
 Accept=yes
 
 [Install]

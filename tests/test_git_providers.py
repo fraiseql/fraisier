@@ -238,6 +238,19 @@ class TestGiteaProvider:
 
         assert result is True
 
+    def test_github_signature_header_is_not_accepted(self):
+        """A Gitea delivery is judged by Gitea's header only."""
+        secret = b"test-secret"
+        payload = b'{"test": "data"}'
+        signature = "sha256=" + hmac.new(secret, payload, hashlib.sha256).hexdigest()
+        provider = Gitea({"webhook_secret": secret.decode()})
+
+        result = provider.verify_webhook_signature(
+            payload, {"x-hub-signature-256": signature}
+        )
+
+        assert result is False
+
     def test_parse_webhook_push_event(self):
         """Test parsing Gitea push event."""
         provider = Gitea({"webhook_secret": "secret"})

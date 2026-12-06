@@ -33,7 +33,7 @@ from typing import TYPE_CHECKING, Any
 
 import yaml
 
-from fraisier.config._lazy_env import LazyEnv
+from fraisier.config._lazy_env import LazyEnv, is_string_like, to_str
 from fraisier.config._validation import (
     backup_tview_data,
     parse_retain_entries,
@@ -339,6 +339,24 @@ class FraisierConfig:
         raw_gh = raw.get("github_actions", {}) or {}
         raw_pg = raw.get("postgresql", {}) or {}
 
+        for retired in ("socket_user", "socket_group"):
+            if retired in raw:
+                raise ValidationError(
+                    f"scaffold.{retired} is no longer read: a deploy socket "
+                    f"belongs to the deploy user (mode 0600). To let another "
+                    f"group trigger deploys, set "
+                    f"scaffold.deploy_socket_allowed_group: <group>",
+                )
+        raw_group = raw.get("deploy_socket_allowed_group")
+        allowed_group: str | None = None
+        if raw_group is not None:
+            allowed_group = to_str(raw_group) if is_string_like(raw_group) else ""
+            if not re.fullmatch(r"[a-z_][a-z0-9_-]*[$]?", allowed_group):
+                raise ValidationError(
+                    "scaffold.deploy_socket_allowed_group must be a group name, "
+                    f"got {raw_group!r}",
+                )
+
         # Fallback deploy_user: scaffold -> top-level -> deployment -> "fraisier"
         deploy_user = raw.get("deploy_user")
         if not deploy_user:
@@ -354,6 +372,7 @@ class FraisierConfig:
             config_path=raw.get("config_path", "/opt/fraisier/fraises.yaml"),
             deploy_environment_file=raw.get("deploy_environment_file"),
             template_dir=raw.get("template_dir"),
+            deploy_socket_allowed_group=allowed_group,
             systemd=SystemdScaffoldConfig(
                 security_hardening=raw_systemd.get("security_hardening", True),
                 memory_max_default=raw_systemd.get("memory_max_default", "4G"),

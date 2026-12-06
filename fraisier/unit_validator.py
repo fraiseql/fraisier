@@ -24,6 +24,8 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from collections.abc import Collection
+
     from fraisier.root_policy import RootPolicy
 
 RULE_SYNTAX = "syntax"
@@ -39,6 +41,7 @@ RULE_STDIO = "stdio"
 RULE_DIRECTORY = "directory"
 RULE_UNIT_NAME = "unit-name"
 RULE_UNIT_SUFFIX = "unit-suffix"
+RULE_ACTIVATION = "activation"
 
 
 @dataclass(frozen=True)
@@ -56,6 +59,8 @@ _ANY = None
 """A directive whose value systemd never acts on as root beyond the unit."""
 
 _UNIT_REFS = "unit-refs"
+_UNIT_ACTIVATIONS = "unit-activations"
+"""A directive that makes systemd start (or stop) the units it names."""
 _EXEC = "exec"
 
 _UNIT_SECTION: dict[str, object] = {
@@ -63,13 +68,13 @@ _UNIT_SECTION: dict[str, object] = {
     "Documentation": _ANY,
     "After": _UNIT_REFS,
     "Before": _UNIT_REFS,
-    "Requires": _UNIT_REFS,
+    "Requires": _UNIT_ACTIVATIONS,
     "Requisite": _UNIT_REFS,
-    "Wants": _UNIT_REFS,
-    "BindsTo": _UNIT_REFS,
+    "Wants": _UNIT_ACTIVATIONS,
+    "BindsTo": _UNIT_ACTIVATIONS,
     "PartOf": _UNIT_REFS,
-    "OnFailure": _UNIT_REFS,
-    "OnSuccess": _UNIT_REFS,
+    "OnFailure": _UNIT_ACTIVATIONS,
+    "OnSuccess": _UNIT_ACTIVATIONS,
     "StartLimitIntervalSec": _ANY,
     "StartLimitBurst": _ANY,
 }
@@ -180,12 +185,12 @@ _TIMER_SECTION: dict[str, object] = {
         ),
         _ANY,
     ),
-    "Unit": _UNIT_REFS,
+    "Unit": _UNIT_ACTIVATIONS,
 }
 
 _INSTALL_SECTION: dict[str, object] = {
-    "WantedBy": _UNIT_REFS,
-    "RequiredBy": _UNIT_REFS,
+    "WantedBy": _UNIT_ACTIVATIONS,
+    "RequiredBy": _UNIT_ACTIVATIONS,
 }
 
 _SECTIONS: dict[str, dict[str, dict[str, object]]] = {
@@ -232,6 +237,26 @@ _SAFE_STDIO = frozenset(
     {"inherit", "null", "journal", "kmsg", "journal+console", "kmsg+console", "socket"}
 )
 
+#: Units outside the project that a unit may start or hook into. Everything
+#: else an activating directive names must be the project's own (see
+#: :func:`_activation_refusal`): root starts what these directives name, and
+#: ``OnSuccess=poweroff.target`` is a valid unit name.
+SYSTEM_UNITS_A_UNIT_MAY_ACTIVATE = frozenset(
+    {
+        "default.target",
+        "multi-user.target",
+        "network.target",
+        "network-online.target",
+        "nss-lookup.target",
+        "time-sync.target",
+        "sockets.target",
+        "timers.target",
+        "postgresql.service",
+    }
+)
+
+_SYSTEMD_DIR = "/etc/systemd/system/"
+
 _UNIT_REF_RE = re.compile(r"^[A-Za-z0-9:_.\\@%-]+$")
 _DIRECTIVE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9]*$")
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
@@ -241,27 +266,50 @@ def _is_root_identity(value: str) -> bool:
     return value == "root" or (value.isdigit() and int(value) == 0)
 
 
+def _trailing_backslashes(line: str) -> int:
+    return len(line) - len(line.rstrip("\\"))
+
+
 def _logical_lines(text: str) -> list[tuple[int, str]] | Refusal:
-    """Join continuation lines the way systemd does; drop comments."""
+    """Join continuation lines the way systemd does; drop comments.
+
+    systemd continues a line only when its last backslash is unescaped, that
+    is, when the line ends in an *odd* number of backslashes. It then replaces
+    that backslash with a space and appends the next line as it stands. A line
+    ending in an even number (``foo\\\\``) is complete, and the next line is a
+    directive of its own. That case is refused rather than parsed: no unit
+    needs it, and it is where a reader that gets the rule wrong folds the next
+    directive out of sight.
+    """
     out: list[tuple[int, str]] = []
-    pending: list[str] = []
+    pending = ""
+    continued = False
     start = 0
     for number, raw in enumerate(text.split("\n"), start=1):
         line = raw.rstrip("\r")
         stripped = line.strip()
-        if pending and stripped.startswith(("#", ";")):
+        if stripped.startswith(("#", ";")):
+            continue  # systemd drops a comment, inside a continuation or not.
+        if not continued and not stripped:
             continue
-        if not pending and (not stripped or stripped.startswith(("#", ";"))):
-            continue
-        if not pending:
+        if not continued:
             start = number
-        if line.endswith("\\"):
-            pending.append(line[:-1])
+        backslashes = _trailing_backslashes(line)
+        if backslashes and backslashes % 2 == 0:
+            return Refusal(
+                RULE_SYNTAX,
+                "the line ends in an even number of backslashes, which systemd "
+                "does not read as a continuation",
+                number,
+            )
+        if backslashes:
+            pending += line[:-1] + " "
+            continued = True
             continue
-        pending.append(line)
-        out.append((start, " ".join(p.strip() for p in pending)))
-        pending = []
-    if pending:
+        out.append((start, (pending + line).strip()))
+        pending = ""
+        continued = False
+    if continued:
         return Refusal(RULE_SYNTAX, "the file ends inside a continued line", start)
     return out
 
@@ -366,6 +414,47 @@ def _environment_refusal(value: str) -> Refusal | None:
     return None
 
 
+def _project_units(
+    name: str, policy: RootPolicy, own_units: Collection[str]
+) -> set[str]:
+    """The units an activating directive of unit *name* may name."""
+    known = set(own_units) | set(policy.units) | {name}
+    known |= {
+        dest.removeprefix(_SYSTEMD_DIR)
+        for dest in policy.operator_only
+        if dest.startswith(_SYSTEMD_DIR) and "/" not in dest.removeprefix(_SYSTEMD_DIR)
+    }
+    stem = name.rpartition(".")[0]
+    known |= {f"{stem}.service", f"{stem}.timer"}
+    return known
+
+
+def _is_known_unit(ref: str, known: set[str], project: str) -> bool:
+    if ref in known or ref in SYSTEM_UNITS_A_UNIT_MAY_ACTIVATE:
+        return True
+    prefix, at, rest = ref.partition("@")
+    if at and f"{prefix}@.{rest.rpartition('.')[2]}" in known:
+        return True  # An instance of a template the project owns.
+    # Everything fraisier renders for the project carries its name; the literal
+    # prefix survives any specifier systemd expands after it.
+    return ref.startswith(tuple(f"fraisier-{project}{sep}" for sep in "-.@"))
+
+
+def _activation_refusal(
+    key: str, value: str, known: set[str], policy: RootPolicy
+) -> Refusal | None:
+    for ref in value.split():
+        if not _is_known_unit(ref, known, policy.project):
+            return Refusal(
+                RULE_ACTIVATION,
+                f"{key}={ref} names a unit outside the project, and not one a "
+                "unit may start ("
+                + ", ".join(sorted(SYSTEM_UNITS_A_UNIT_MAY_ACTIVATE))
+                + ")",
+            )
+    return None
+
+
 def _value_refusal(
     kind: object, key: str, value: str, policy: RootPolicy
 ) -> Refusal | None:
@@ -373,7 +462,7 @@ def _value_refusal(
         return None
     if kind is _EXEC:
         return _exec_refusal(value, policy, key)
-    if kind is _UNIT_REFS:
+    if kind is _UNIT_REFS or kind is _UNIT_ACTIVATIONS:
         bad = [t for t in value.split() if not _UNIT_REF_RE.match(t)]
         if bad:
             return Refusal(RULE_SYNTAX, f"{key}= names {bad[0]!r}, not a unit name")
@@ -416,8 +505,16 @@ def _safe_name(key: str) -> str:
     return key if _DIRECTIVE_RE.match(key) and len(key) <= 64 else "<unreadable>"
 
 
-def validate_unit(name: str, text: str, policy: RootPolicy) -> list[Refusal]:
-    """Every reason root must not install *text* as unit *name*. Empty = allowed."""
+def validate_unit(
+    name: str, text: str, policy: RootPolicy, *, own_units: Collection[str] = ()
+) -> list[Refusal]:
+    """Every reason root must not install *text* as unit *name*. Empty = allowed.
+
+    *own_units* names the units installed alongside this one (the rest of the
+    render, or of the app's manifest): the units an activating directive
+    (``Requires=``, ``OnSuccess=``, a timer's ``Unit=`` …) may name, besides
+    the ones the policy knows and :data:`SYSTEM_UNITS_A_UNIT_MAY_ACTIVATE`.
+    """
     suffix = next((s for s in UNIT_SUFFIXES if name.endswith(s)), None)
     if suffix is None:
         return [Refusal(RULE_UNIT_SUFFIX, f"{name} is not a .service or .timer")]
@@ -428,6 +525,7 @@ def validate_unit(name: str, text: str, policy: RootPolicy) -> list[Refusal]:
         return [lines]
 
     sections = _SECTIONS[suffix]
+    known_units = _project_units(name, policy, own_units)
     refusals: list[Refusal] = []
     current: dict[str, object] | None = None
     users: list[str] = []
@@ -468,6 +566,8 @@ def validate_unit(name: str, text: str, policy: RootPolicy) -> list[Refusal]:
         if key == "User":
             users.append(value)
         refusal = _value_refusal(current[key], key, value, policy)
+        if refusal is None and current[key] is _UNIT_ACTIVATIONS:
+            refusal = _activation_refusal(key, value, known_units, policy)
         if refusal is not None:
             refusals.append(
                 Refusal(refusal.rule, refusal.message, refusal.line or number)

@@ -4,6 +4,7 @@ Supports any Git provider: GitHub, GitLab, Gitea, Bitbucket, or custom.
 """
 
 import asyncio
+import hashlib
 import hmac
 import json
 import logging
@@ -18,7 +19,7 @@ from fastapi.responses import JSONResponse
 
 from ._env import get_int_env
 from .config import get_config, reset_config
-from .config._lazy_env import LazyEnv, to_str
+from .config._lazy_env import LazyEnv, is_string_like, to_str
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -53,7 +54,7 @@ from .status import (
     reconcile_orphaned_deploys,
     write_status,
 )
-from .webhook_rate_limit import check_rate_limit
+from .webhook_rate_limit import check_rate_limit, configured_rate_limit, get_client_ip
 from .webhook_self_upgrade import maybe_self_upgrade
 from .worker_logging import SELF_UPGRADE_LOG_DIR
 
@@ -817,6 +818,43 @@ def _draining_response(
     }
 
 
+def _clone_url_repository(clone_url: str) -> str | None:
+    """``owner/repo`` from a hosted clone URL; None for a local path.
+
+    ``https://host/owner/repo.git``, ``ssh://git@host:22/owner/repo.git`` and
+    ``git@host:owner/repo.git`` all give ``owner/repo`` (and a GitLab group
+    path its full ``group/sub/repo``).
+    """
+    url = clone_url.strip()
+    if "://" in url:
+        scheme, _, rest = url.partition("://")
+        if scheme == "file":
+            return None
+        path = rest.partition("/")[2]
+    elif ":" in url and not url.startswith("/"):
+        path = url.partition(":")[2]  # scp-like: user@host:owner/repo.git
+    else:
+        return None
+    path = path.strip("/").removesuffix(".git").strip("/")
+    return path or None
+
+
+def _repository_mismatch(fraise_config: dict[str, Any], event: WebhookEvent) -> bool:
+    """Whether *event* comes from another repository than the fraise deploys.
+
+    Judged only when the fraise names a hosted ``clone_url``: a local path
+    says nothing about which hosted repository feeds it. A delivery that names
+    no repository then mismatches, since nothing shows it is the right one.
+    """
+    clone_url = fraise_config.get("clone_url")
+    expected = (
+        _clone_url_repository(to_str(clone_url)) if is_string_like(clone_url) else None
+    )
+    if expected is None:
+        return False
+    return (event.repository or "").strip("/").lower() != expected.lower()
+
+
 def _dispatch_deployment(
     event: WebhookEvent,
     background_tasks: BackgroundTasks,
@@ -832,6 +870,25 @@ def _dispatch_deployment(
     """
     assert event.branch is not None  # caller guards on event.branch before dispatch
     fraise_configs = config.get_fraises_for_branch(event.branch)
+    mismatched = [c for c in fraise_configs if _repository_mismatch(c, event)]
+    for fraise_config in mismatched:
+        logger.warning(
+            "Push to %s from repository %r ignored for %s/%s: its clone_url is %s",
+            event.branch,
+            event.repository,
+            fraise_config.get("fraise_name"),
+            fraise_config.get("environment"),
+            fraise_config.get("clone_url"),
+        )
+    if mismatched and len(mismatched) == len(fraise_configs):
+        return {
+            "status": "ignored",
+            "reason": f"repository {event.repository!r} is not the one configured "
+            f"for branch '{event.branch}'",
+            "provider": event.provider,
+            "webhook_id": webhook_id,
+        }
+    fraise_configs = [c for c in fraise_configs if c not in mismatched]
 
     if not fraise_configs:
         logger.info(f"No fraise configured for branch: {event.branch}")
@@ -958,27 +1015,23 @@ def process_webhook_event(
     }
 
 
-def _detect_git_provider(headers: dict[str, str], query_provider: str | None) -> str:
-    """Auto-detect git provider from headers or query parameter."""
-    if query_provider:
-        return query_provider
+def _configured_git_provider() -> str:
+    """The git provider this host verifies deliveries for.
 
-    header_signatures: dict[str, str] = {
-        "x-github-event": "github",
-        "x-gitlab-event": "gitlab",
-        "x-gitea-event": "gitea",
-        "x-event-key": "bitbucket",
-    }
-    lower_headers = {k.lower() for k in headers}
-    for header, provider in header_signatures.items():
-        if header in lower_headers:
-            return provider
-
+    It comes from the host's configuration (``FRAISIER_GIT_PROVIDER``, then
+    ``git.provider`` in fraises.yaml, else GitHub), never from the request:
+    a caller who picks the provider picks the signature scheme and header it
+    is judged by.
+    """
+    if name := os.getenv("FRAISIER_GIT_PROVIDER"):
+        return name
     try:
-        config = get_config()
-        return config.get_git_provider_config().get("provider", "github")
-    except FileNotFoundError:
+        name = get_config().get_git_provider_config().get("provider", "github")
+    except FileNotFoundError, FrameworkError:
+        # A broken fraises.yaml is refused, with its reason, by
+        # _verify_signature; the provider name does not matter by then.
         return "github"
+    return to_str(name) if is_string_like(name) and to_str(name) else "github"
 
 
 def _collect_webhook_secrets() -> list[str]:
@@ -1091,62 +1144,96 @@ def _verify_signature(
     raise _structured_error(401, "authentication_error", "Invalid webhook signature")
 
 
-async def _normalize_event(
+def _normalize_event(
     provider: GitProvider,
-    request: Request,
+    payload: Any,
     normalized_headers: dict[str, str],
 ) -> WebhookEvent:
-    """Parse request JSON and build a normalized WebhookEvent."""
-    try:
-        payload = await request.json()
-    except json.JSONDecodeError as e:
-        raise _structured_error(400, "validation_error", "Invalid JSON payload") from e
-
+    """Build a normalized WebhookEvent from the parsed payload."""
     event = provider.parse_webhook_event(normalized_headers, payload)
     logger.info(f"Received {event.provider} event: {event.event_type}")
     return event
+
+
+#: GitHub caps a delivery at 25 MB; nothing a provider sends is larger.
+_DEFAULT_MAX_BODY_BYTES = 25 * 1024 * 1024
+
+
+async def _read_capped_body(request: Request) -> bytes:
+    """The request body, refused with 413 past ``FRAISIER_WEBHOOK_MAX_BODY_BYTES``.
+
+    Checked on the declared length first, then on what actually arrives, so a
+    chunked body cannot grow past the cap in memory.
+    """
+    cap = get_int_env(
+        "FRAISIER_WEBHOOK_MAX_BODY_BYTES", default=_DEFAULT_MAX_BODY_BYTES, min_value=1
+    )
+    too_large = _structured_error(
+        413, "payload_too_large", f"request body exceeds {cap} bytes"
+    )
+    declared = request.headers.get("content-length", "")
+    if declared.isdigit() and int(declared) > cap:
+        raise too_large
+    chunks: list[bytes] = []
+    size = 0
+    async for chunk in request.stream():
+        size += len(chunk)
+        if size > cap:
+            raise too_large
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 @app.post("/webhook", response_model=None)
 async def generic_webhook(
     request: Request, background_tasks: BackgroundTasks
 ) -> dict[str, Any] | JSONResponse:
-    """Receive webhook from any Git provider.
+    """Receive a webhook from the configured Git provider.
 
-    The provider is auto-detected from headers, or can be specified
-    via query parameter: /webhook?provider=gitlab
+    The provider is the host's (see ``_configured_git_provider``); headers and
+    query parameters that name another one are ignored. A body accepted once is
+    refused for the dedupe window, whatever its delivery id.
 
     Returns ``JSONResponse(503)`` with a ``Retry-After`` header when the
     webhook is draining for a self-upgrade (see ``_is_draining_response``).
     """
     from .database import get_db
 
-    client_ip = request.client.host if request.client else "unknown"
+    peer = request.client.host if request.client else "unknown"
+    client_ip = get_client_ip(peer, headers=dict(request.headers))
     if not check_rate_limit(client_ip):
         raise _structured_error(429, "rate_limited", "Too many requests")
 
-    body = await request.body()
+    body = await _read_capped_body(request)
     headers = dict(request.headers)
 
-    provider_name = _detect_git_provider(headers, request.query_params.get("provider"))
+    provider_name = _configured_git_provider()
     provider, normalized_headers = _verify_signature(provider_name, body, headers)
 
     if provider_name == "github":
         delivery_id = normalized_headers.get("x-github-delivery", "").strip()
         if not delivery_id:
             raise _structured_error(400, "validation_error", "missing delivery id")
-        from .git.github import _delivery_dedupe
 
-        if _delivery_dedupe.seen(delivery_id):
-            logger.info("Replay rejected: delivery %s already processed", delivery_id)
-            raise _structured_error(409, "replay_rejected", "replay rejected")
+    # Keyed on what the signature covers: a delivery id travels outside it,
+    # so a captured body would replay under a fresh one.
+    from .git.github import _delivery_dedupe
 
-    event = await _normalize_event(provider, request, normalized_headers)
+    body_digest = hashlib.sha256(body).hexdigest()
+    if _delivery_dedupe.seen(body_digest):
+        logger.info("Replay rejected: body sha256 %s already processed", body_digest)
+        raise _structured_error(409, "replay_rejected", "replay rejected")
+
+    try:
+        payload = json.loads(body)
+    except (json.JSONDecodeError, UnicodeDecodeError) as e:
+        raise _structured_error(400, "validation_error", "Invalid JSON payload") from e
+    event = _normalize_event(provider, payload, normalized_headers)
 
     db = get_db()
     webhook_id = db.record_webhook_event(
         event_type=event.event_type,
-        payload=json.dumps(await request.json()),
+        payload=json.dumps(payload),
         branch=event.branch,
         commit_sha=event.commit_sha,
         sender=event.sender,
@@ -1155,6 +1242,8 @@ async def generic_webhook(
 
     result = process_webhook_event(event, background_tasks, webhook_id)
     if _is_draining_response(result):
+        # Refused, not processed: its retry must not read as a replay.
+        _delivery_dedupe.forget(body_digest)
         deployments = result.get("deployments") or [
             {k: v for k, v in result.items() if k != "webhook_id"}
         ]
@@ -1193,6 +1282,14 @@ def _get_webhook_secret() -> str:
     return secrets[0]
 
 
+def _require_deployment_token(request: Request) -> None:
+    """Refuse unless ``X-Deployment-Token`` is one of the webhook secrets."""
+    token = request.headers.get("X-Deployment-Token")
+    secrets = _collect_webhook_secrets()
+    if not token or not any(hmac.compare_digest(token, s) for s in secrets):
+        raise _structured_error(403, "authentication_error", "Invalid or missing token")
+
+
 @app.get("/api/status/{fraise_name}")
 async def get_deploy_status(fraise_name: str) -> dict[str, Any]:
     """Public deployment status — safe fields only."""
@@ -1222,10 +1319,7 @@ async def get_deploy_details(fraise_name: str, request: Request) -> dict[str, An
         raise _structured_error(
             400, "validation_error", f"Invalid fraise name: {fraise_name!r}"
         )
-    token = request.headers.get("X-Deployment-Token")
-    secrets = _collect_webhook_secrets()
-    if not token or not any(hmac.compare_digest(token, s) for s in secrets):
-        raise _structured_error(403, "authentication_error", "Invalid or missing token")
+    _require_deployment_token(request)
 
     status = read_status(fraise_name)
     if status is None:
@@ -1261,12 +1355,7 @@ async def get_deploy_details(fraise_name: str, request: Request) -> dict[str, An
 async def github_webhook(
     request: Request, background_tasks: BackgroundTasks
 ) -> dict[str, Any] | JSONResponse:
-    """GitHub-specific webhook endpoint (legacy, use /webhook instead)."""
-    from starlette.datastructures import QueryParams
-
-    # Inject the provider hint via a proper QueryParams object instead of
-    # mutating _query_params as a raw dict (wrong type, breaks on API changes).
-    request._query_params = QueryParams("provider=github")
+    """Legacy alias of ``/webhook``; the configured provider applies."""
     return await generic_webhook(request, background_tasks)
 
 
@@ -1277,8 +1366,9 @@ async def health_check() -> dict[str, str]:
 
 
 @app.get("/fraises")
-async def list_fraises() -> dict[str, Any]:
-    """List all configured fraises."""
+async def list_fraises(request: Request) -> dict[str, Any]:
+    """List all configured fraises (authenticated, as the failure details are)."""
+    _require_deployment_token(request)
     config = get_config()
     return {
         "fraises": config.list_fraises_detailed(),
@@ -1308,8 +1398,7 @@ def run_server() -> None:
     host = os.getenv("FRAISIER_HOST", "0.0.0.0")
     port = get_int_env("FRAISIER_PORT", default=8080, min_value=1)
 
-    rate_limit = get_int_env("FRAISIER_RATE_LIMIT", default=10, min_value=1)
-    _validate_env_config(port, rate_limit)
+    _validate_env_config(port, configured_rate_limit())
 
     logger.info(f"Starting Fraisier webhook server on {host}:{port}")
 

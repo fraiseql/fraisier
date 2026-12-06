@@ -130,7 +130,6 @@ class ServerBootstrapper:
     def bootstrap(self) -> BootstrapResult:
         """Run all provisioning steps in order, aborting on the first failure."""
         result = BootstrapResult()
-        remote_scaffold_dir = "/tmp/fraisier-bootstrap"
 
         for step_fn in (
             self._create_deploy_user,

@@ -500,6 +500,121 @@ class TestNeverTheStanzasOwnSource:
         assert reply["ok"] is True
 
 
+class TestTheSourceGuardReadsWhatPostgresReads:
+    """``include`` files, any case of the name, and the server's ``-c`` options."""
+
+    ARCHIVE = "pgbackrest --stanza=main archive-push %p"
+
+    def etc(self, tmp_path: Path) -> Path:
+        etc = tmp_path / "etc"
+        (etc / "18" / "staging").mkdir(parents=True)
+        return etc
+
+    def stop(self, etc: Path, listing: str = DOWN) -> dict:
+        return helper.Operations(
+            config(),
+            run=FakeRunner(("pg_lsclusters", 0, listing, "")),
+            is_dir=lambda _p: True,
+            etc_root=etc,
+        ).handle(Request("stop"))
+
+    @pytest.mark.parametrize("directive", ["include", "include_if_exists"])
+    def test_an_included_file_is_read(self, tmp_path, directive) -> None:
+        etc = self.etc(tmp_path)
+        cluster = etc / "18" / "staging"
+        (cluster / "postgresql.conf").write_text(f"{directive} 'archive.inc'\n")
+        (cluster / "archive.inc").write_text(f"archive_command = '{self.ARCHIVE}'\n")
+
+        reply = self.stop(etc)
+
+        assert reply["ok"] is False
+        assert "archive.inc" in reply["error"]
+
+    def test_an_included_directory_is_read(self, tmp_path) -> None:
+        etc = self.etc(tmp_path)
+        cluster = etc / "18" / "staging"
+        (cluster / "postgresql.conf").write_text("include_dir = 'extra'\n")
+        (cluster / "extra").mkdir()
+        (cluster / "extra" / "10-archive.conf").write_text(
+            f"archive_command = '{self.ARCHIVE}'\n"
+        )
+
+        assert self.stop(etc)["ok"] is False
+
+    def test_includes_nest_and_cycles_end(self, tmp_path) -> None:
+        etc = self.etc(tmp_path)
+        cluster = etc / "18" / "staging"
+        (cluster / "postgresql.conf").write_text("include 'a.conf'\n")
+        (cluster / "a.conf").write_text("include 'a.conf'\ninclude 'b.conf'\n")
+        (cluster / "b.conf").write_text(f"archive_command '{self.ARCHIVE}'\n")
+
+        assert self.stop(etc)["ok"] is False
+
+    @pytest.mark.parametrize("name", ["ARCHIVE_COMMAND", "Archive_Command"])
+    def test_the_name_is_case_insensitive(self, tmp_path, name) -> None:
+        etc = self.etc(tmp_path)
+        (etc / "18" / "staging" / "postgresql.conf").write_text(
+            f"{name} = '{self.ARCHIVE}'\n"
+        )
+
+        assert self.stop(etc)["ok"] is False
+
+    @pytest.mark.parametrize(
+        "options",
+        [
+            f"-c 'archive_command={ARCHIVE}'",
+            f"-o \"-c 'archive_command={ARCHIVE}'\"",
+            f"--options='--archive-command=\"{ARCHIVE}\"'",
+        ],
+    )
+    def test_pg_ctl_options_are_read(self, tmp_path, options) -> None:
+        etc = self.etc(tmp_path)
+        quoted = options.replace("'", "''")
+        (etc / "18" / "staging" / "pg_ctl.conf").write_text(
+            f"pg_ctl_options = '{quoted}'\n"
+        )
+
+        assert self.stop(etc)["ok"] is False
+
+    def test_the_last_starts_options_are_read(self, tmp_path) -> None:
+        etc = self.etc(tmp_path)
+        datadir = tmp_path / "data"
+        datadir.mkdir()
+        (datadir / "postmaster.opts").write_text(
+            f'/usr/lib/postgresql/18/bin/postgres "-D" "{datadir}" '
+            f'"-c" "archive_command={self.ARCHIVE}"\n'
+        )
+        listing = f"18 staging 5433 down postgres {datadir} /var/log/x.log\n"
+
+        assert self.stop(etc, listing)["ok"] is False
+
+    def test_a_config_file_named_on_the_command_line_is_read(self, tmp_path) -> None:
+        etc = self.etc(tmp_path)
+        elsewhere = tmp_path / "elsewhere.conf"
+        elsewhere.write_text(f"archive_command = '{self.ARCHIVE}'\n")
+        datadir = tmp_path / "data"
+        datadir.mkdir()
+        (datadir / "postmaster.opts").write_text(
+            f'/usr/lib/postgresql/18/bin/postgres "-D" "{datadir}" '
+            f'"-c" "config_file={elsewhere}"\n'
+        )
+        listing = f"18 staging 5433 down postgres {datadir} /var/log/x.log\n"
+
+        assert self.stop(etc, listing)["ok"] is False
+
+    def test_another_stanza_anywhere_does_not_trip_it(self, tmp_path) -> None:
+        etc = self.etc(tmp_path)
+        cluster = etc / "18" / "staging"
+        other = "pgbackrest --stanza=mainframe archive-push %p"
+        (cluster / "postgresql.conf").write_text("include 'archive.inc'\n")
+        (cluster / "archive.inc").write_text(f"ARCHIVE_COMMAND = '{other}'\n")
+        (cluster / "pg_ctl.conf").write_text(
+            f"pg_ctl_options = '-o \"-c archive_command=''{other}''\"'\n"
+        )
+
+        assert self.stop(etc)["ok"] is True
+
+
 class TestWhatTheHelperRefusesToBelieve:
     def test_a_cluster_owned_by_root_is_refused(self) -> None:
         """pgBackRest would run as root and write root-owned files into a data directory."""

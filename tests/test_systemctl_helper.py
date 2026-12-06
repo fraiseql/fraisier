@@ -503,7 +503,12 @@ class TestMainConnectionErrorLogging:
             ),
             patch.object(systemctl_helper, "_handle_connection", side_effect=boom),
             patch.object(helper_version, "logger") as mock_logger,
-            patch.object(systemctl_helper.sys, "argv", ["fraisier-systemctl-helper"]),
+            patch.object(
+                systemctl_helper.sys,
+                "argv",
+                ["fraisier-systemctl-helper", "--deploy-uid", "1000"],
+            ),
+            patch.object(systemctl_helper, "check_peer_creds"),
         ):
             systemctl_helper.main()
 
@@ -539,23 +544,19 @@ class TestServeConnectionEnforcesPeerCreds:
         assert data["ok"] is False
         assert "peer" in data["error"].lower()
 
-    def test_none_expected_uid_skips_check(self):
-        """``expected_uid=None`` is the transitional fallback for old units."""
-        import os
-
+    def test_none_expected_uid_refuses(self):
+        """No deploy uid to check against: the root helper serves nobody."""
         server, client = _make_socket_pair()
-        # Send a daemon-reload request so _handle_connection has work.
         client.sendall(b'{"action": "daemon-reload"}\n')
         client.shutdown(_socket.SHUT_WR)
         with patch("fraisier.systemctl_helper.subprocess.run") as run:
-            run.return_value = subprocess.CompletedProcess(
-                args=[], returncode=0, stdout="", stderr=""
-            )
             _serve_connection(
                 server,
                 expected_uid=None,
                 allowed_services=frozenset(),
             )
-        # The handler ran (dispatched daemon-reload); peer-creds was bypassed.
-        run.assert_called_once()
-        del os, client
+        data = _recv_json(client)
+        client.close()
+        run.assert_not_called()
+        assert data["ok"] is False
+        assert "deploy-user" in data["error"]

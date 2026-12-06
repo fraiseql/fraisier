@@ -500,6 +500,11 @@ git --work-tree=/var/www/my-api --git-dir=.../my-api.git checkout -f origin/main
 
 This means:
 - Rollback is instant — it just checks out the previous SHA
+- The previous SHA is the environment's own: each successful deploy (or
+  rollback) records its commit as `refs/fraisier/deployed/<fraise>/<environment>`
+  in the bare repo. The repo's `HEAD` is shared by every environment of the
+  fraise and moves with each of their deploys, so it is not used, except for an
+  environment deployed before that record existed whose worktree still holds it
 - There is no risk of merge conflicts or dirty state in the worktree
 - The bare repo is the only copy on disk that tracks history
 
@@ -540,9 +545,10 @@ The deployment sequence:
 5. **Service restart**: calls `systemctl restart` via the restricted wrapper script.
 6. **Health check**: polls `health_check.url` with exponential backoff until the service
    responds healthy or retries are exhausted.
-7. **Auto-rollback on failure**: if the health check fails and a previous SHA is available,
-   Fraisier undoes migrations, checks out the old SHA, restarts the service, and marks the
-   deployment as `ROLLED_BACK`.
+7. **Auto-rollback on failure**: if the health check fails and this environment has a
+   previous SHA (see above), Fraisier undoes migrations, checks out the old SHA, restarts
+   the service, and marks the deployment as `ROLLED_BACK`. A failed first deploy has no
+   previous SHA and is reported `FAILED`: the clone's default branch was never deployed.
 
 ### 3. Monitor progress
 
@@ -1881,6 +1887,33 @@ When `install.user` differs from `deploy_user`, fraisier runs `chown -R <install
 <app_path>/.venv` before the install step. This prevents permission errors that occur when the
 `.venv` directory (gitignored, so not recreated by checkout) was previously owned by the deploy
 user.
+
+### Who may trigger a deploy: the deploy socket
+
+Each fraise environment has a deploy socket,
+`/run/fraisier/<fraise>-<environment>/deploy.sock`, and whoever can connect to
+it can start a deploy. By default that is the deploy user alone: the socket is
+`deploy_user`'s with mode `0600`, and `deploy-daemon` also checks the
+connecting process (`SO_PEERCRED`) and refuses any uid other than the deploy
+user's or root's. The webhook, `deploy-checker` and `fraisier deploy` all run
+as the deploy user, so nothing else is needed.
+
+If another program must trigger deploys itself (a web application running as
+`www-data`, for instance), name its group explicitly:
+
+```yaml
+scaffold:
+  deploy_socket_allowed_group: www-data
+```
+
+The socket then belongs to that group with mode `0660`, and the daemon also
+accepts processes whose group id is that group or whose user is a member of
+it. Every member of the group can deploy: choose a group that holds only the
+programs that should. Re-run `fraisier scaffold` and `scaffold-install` after
+changing it.
+
+`scaffold.socket_user` and `scaffold.socket_group` are refused: they never took
+effect (the socket was always `www-data`'s), and the opt-in above replaces them.
 
 ### Service restart wrapper
 

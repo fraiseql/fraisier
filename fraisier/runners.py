@@ -209,13 +209,17 @@ class SSHRunner:
     ) -> subprocess.CompletedProcess[str]:
         """Upload a single file to the remote host using scp.
 
-        When *use_sudo* is enabled, uploads to a temporary path first and
-        then moves the file into place with ``sudo mv``, since scp itself
-        cannot write to directories owned by root.
+        When *use_sudo* is enabled, uploads into a fresh private directory
+        (``mktemp -d``, made as the SSH user, mode 0700) first and then moves
+        the file into place with ``sudo mv``, since scp itself cannot write to
+        directories owned by root. A fixed name in ``/tmp`` let another local
+        user create the file first and change it before root moved it.
         """
         dest = remote_path
+        staging_dir: str | None = None
         if self.use_sudo:
-            dest = f"/tmp/.fraisier-upload-{PurePosixPath(remote_path).name}"
+            staging_dir = self._remote_mkdtemp()
+            dest = f"{staging_dir}/{PurePosixPath(remote_path).name}"
 
         # Defensive flag set comes from ssh.scp_options — closes LB-7.
         scp_cmd = [
@@ -224,16 +228,38 @@ class SSHRunner:
             str(local_path),
             f"{self.user}@{self.host}:{dest}",
         ]
-        result = subprocess.run(
-            scp_cmd,
-            capture_output=True,
-            text=True,
-            timeout=DEFAULT_EXEC_TIMEOUT,
-            check=True,
-        )
-        if self.use_sudo:
-            self.run(["mv", dest, remote_path])
+        try:
+            result = subprocess.run(
+                scp_cmd,
+                capture_output=True,
+                text=True,
+                timeout=DEFAULT_EXEC_TIMEOUT,
+                check=True,
+            )
+            if staging_dir is not None:
+                self.run(["mv", dest, remote_path])
+        finally:
+            if staging_dir is not None:
+                with contextlib.suppress(Exception):
+                    ssh.short_cmd(self._target, ["rm", "-rf", staging_dir], check=False)
         return result
+
+    def _remote_mkdtemp(self) -> str:
+        """A new private directory on the remote host, made without sudo."""
+        made = ssh.short_cmd(
+            self._target,
+            ["mktemp", "-d", "/tmp/.fraisier-upload-XXXXXXXXXX"],
+            timeout=DEFAULT_EXEC_TIMEOUT,
+        )
+        path = made.stdout.strip()
+        if not path.startswith("/tmp/.fraisier-upload-") or "\n" in path:
+            raise subprocess.CalledProcessError(
+                made.returncode,
+                made.args,
+                output=made.stdout,
+                stderr=f"mktemp -d returned no usable directory: {path!r}",
+            )
+        return path
 
     def upload_tree(self, local_dir: Path, remote_dir: str) -> None:
         """Upload a directory tree to the remote host via tar piped over SSH.

@@ -1747,10 +1747,16 @@ class TestWebhookRoutes:
 
     def test_list_fraises_endpoint(self, webhook_client, sample_config):
         """Test /fraises endpoint."""
-        with patch("fraisier.webhook.get_config") as mock_config:
+        token = "a-webhook-secret-of-at-least-32-chars"
+        with (
+            patch("fraisier.webhook.get_config") as mock_config,
+            patch("fraisier.webhook._collect_webhook_secrets", return_value=[token]),
+        ):
             mock_config.return_value = sample_config
 
-            response = webhook_client.get("/fraises")
+            response = webhook_client.get(
+                "/fraises", headers={"X-Deployment-Token": token}
+            )
             assert response.status_code == 200
             data = response.json()
             assert "fraises" in data
@@ -1789,17 +1795,28 @@ class TestWebhookRoutes:
         assert data["error_type"] == "validation_error"
 
     def test_webhook_post_unknown_provider(
-        self, webhook_client, sample_webhook_payload
+        self, webhook_client, sample_webhook_payload, monkeypatch
     ):
-        """Test webhook with unknown provider."""
-        response = webhook_client.post(
-            "/webhook?provider=unknown",
-            json=sample_webhook_payload,
-        )
+        """An unknown configured provider is a 400."""
+        monkeypatch.setenv("FRAISIER_GIT_PROVIDER", "unknown")
+        response = webhook_client.post("/webhook", json=sample_webhook_payload)
         assert response.status_code == 400
 
+    def test_the_query_does_not_choose_the_provider(
+        self, webhook_client, sample_webhook_payload
+    ):
+        """?provider= is ignored: the configured (default github) one applies."""
+        with patch("fraisier.webhook.get_provider") as mock_get_provider:
+            mock_get_provider.return_value.verify_webhook_signature.return_value = False
+            response = webhook_client.post(
+                "/webhook?provider=unknown",
+                json=sample_webhook_payload,
+            )
+        assert response.status_code == 401
+        assert mock_get_provider.call_args[0][0] == "github"
+
     def test_webhook_provider_auto_detection_github(self, webhook_client, test_db):
-        """Test webhook provider auto-detection for GitHub."""
+        """Without configuration the provider is GitHub."""
         with patch("fraisier.webhook.get_provider") as mock_get_provider:
             mock_provider = MagicMock()
             mock_provider.verify_webhook_signature.return_value = True
@@ -1829,8 +1846,11 @@ class TestWebhookRoutes:
             call_args = mock_get_provider.call_args
             assert call_args[0][0] == "github"
 
-    def test_webhook_provider_auto_detection_gitlab(self, webhook_client, test_db):
-        """Test webhook provider auto-detection for GitLab."""
+    def test_webhook_provider_auto_detection_gitlab(
+        self, webhook_client, test_db, monkeypatch
+    ):
+        """The configured provider (gitlab) judges a GitLab delivery."""
+        monkeypatch.setenv("FRAISIER_GIT_PROVIDER", "gitlab")
         with patch("fraisier.webhook.get_provider") as mock_get_provider:
             mock_provider = MagicMock()
             mock_provider.verify_webhook_signature.return_value = True
@@ -1923,6 +1943,18 @@ class TestWebhookRoutes:
 class TestMultiProviderRouting:
     """Tests for multi-provider webhook routing."""
 
+    def test_a_header_naming_another_provider_is_ignored(
+        self, webhook_client, monkeypatch
+    ):
+        monkeypatch.setenv("FRAISIER_GIT_PROVIDER", "gitlab")
+        with patch("fraisier.webhook.get_provider") as mock_get_provider:
+            mock_get_provider.return_value.verify_webhook_signature.return_value = False
+            response = webhook_client.post(
+                "/webhook", json={"zen": "x"}, headers={"X-Gitea-Event": "push"}
+            )
+        assert response.status_code == 401
+        assert mock_get_provider.call_args[0][0] == "gitlab"
+
     def _mock_provider_push(self, provider_name, mock_get_provider):
         """Set up a mock provider that returns a push event."""
         mock_provider = MagicMock()
@@ -1939,8 +1971,9 @@ class TestMultiProviderRouting:
         mock_get_provider.return_value = mock_provider
         return mock_provider
 
-    def test_webhook_auto_detection_gitea(self, webhook_client, test_db):
-        """Gitea events are auto-detected from X-Gitea-Event header."""
+    def test_webhook_auto_detection_gitea(self, webhook_client, test_db, monkeypatch):
+        """The configured provider (gitea) judges a Gitea delivery."""
+        monkeypatch.setenv("FRAISIER_GIT_PROVIDER", "gitea")
         with patch("fraisier.webhook.get_provider") as mock_get_provider:
             mock_provider = MagicMock()
             mock_provider.verify_webhook_signature.return_value = True
@@ -1965,8 +1998,11 @@ class TestMultiProviderRouting:
             mock_get_provider.assert_called()
             assert mock_get_provider.call_args[0][0] == "gitea"
 
-    def test_webhook_auto_detection_bitbucket(self, webhook_client, test_db):
-        """Bitbucket events are auto-detected from X-Event-Key header."""
+    def test_webhook_auto_detection_bitbucket(
+        self, webhook_client, test_db, monkeypatch
+    ):
+        """The configured provider (bitbucket) judges a Bitbucket delivery."""
+        monkeypatch.setenv("FRAISIER_GIT_PROVIDER", "bitbucket")
         with patch("fraisier.webhook.get_provider") as mock_get_provider:
             mock_provider = MagicMock()
             mock_provider.verify_webhook_signature.return_value = True
@@ -2008,8 +2044,10 @@ class TestMultiProviderRouting:
         header_key,
         header_value,
         tmp_path,
+        monkeypatch,
     ):
         """All four providers route push events through the same deployment path."""
+        monkeypatch.setenv("FRAISIER_GIT_PROVIDER", provider_name)
 
         @contextmanager
         def tmp_lock(fraise_name):
@@ -2408,11 +2446,12 @@ class TestStructuredErrorResponses:
         assert data["error_type"] == "validation_error"
 
     def test_unknown_provider_returns_structured_error(
-        self, webhook_client, sample_webhook_payload
+        self, webhook_client, sample_webhook_payload, monkeypatch
     ):
-        """400 for unknown provider returns structured error."""
+        """400 for an unknown configured provider returns structured error."""
+        monkeypatch.setenv("FRAISIER_GIT_PROVIDER", "unknown")
         response = webhook_client.post(
-            "/webhook?provider=unknown",
+            "/webhook",
             json=sample_webhook_payload,
         )
         assert response.status_code == 400

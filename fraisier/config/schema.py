@@ -447,8 +447,10 @@ class ScaffoldConfig:
     config_path: str = "/opt/fraisier/fraises.yaml"
     deploy_environment_file: str | None = None
     template_dir: str | None = None
-    socket_user: str = "www-data"
-    socket_group: str = "www-data"
+    #: A group whose members may also trigger deploys through the deploy
+    #: sockets (e.g. a web application's ``www-data``). None: the deploy user
+    #: alone (socket mode 0600).
+    deploy_socket_allowed_group: str | None = None
     systemd: SystemdScaffoldConfig = field(default_factory=SystemdScaffoldConfig)
     nginx: NginxScaffoldConfig = field(default_factory=NginxScaffoldConfig)
     github_actions: GithubActionsScaffoldConfig = field(

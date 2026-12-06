@@ -15,11 +15,11 @@ from fraisier.webhook import app
 WEBHOOK_SECRET = "test-webhook-secret-replay-protection-32c"
 
 
-def _push_body() -> bytes:
+def _push_body(*, after: str = "abc123def456") -> bytes:
     return json.dumps(
         {
             "ref": "refs/heads/main",
-            "after": "abc123def456",
+            "after": after,
             "repository": {"full_name": "test/repo"},
             "sender": {"login": "dev"},
         }
@@ -112,22 +112,94 @@ class TestWebhookReplayProtection:
         assert second.status_code == 409
         assert "replay" in second.json().get("message", "").lower()
 
-    def test_distinct_delivery_ids_both_accepted(self, client):
-        body = _push_body()
+    def test_distinct_bodies_both_accepted(self, client):
+        first, second = _push_body(), _push_body(after="fedcba654321")
         with patch("fraisier.webhook.get_config") as mock_cfg:
             mock_cfg.side_effect = FileNotFoundError
             r1 = client.post(
                 "/webhook/github",
+                content=first,
+                headers=_sign_github(first, WEBHOOK_SECRET, delivery_id="del-A"),
+            )
+            r2 = client.post(
+                "/webhook/github",
+                content=second,
+                headers=_sign_github(second, WEBHOOK_SECRET, delivery_id="del-B"),
+            )
+        assert r1.status_code == 200
+        assert r2.status_code == 200
+
+    def test_a_signed_body_replayed_under_a_new_delivery_id_is_rejected(self, client):
+        """The delivery id is outside the signature; the body is what counts."""
+        body = _push_body()
+        with patch("fraisier.webhook.get_config") as mock_cfg:
+            mock_cfg.side_effect = FileNotFoundError
+            r1 = client.post(
+                "/webhook",
                 content=body,
                 headers=_sign_github(body, WEBHOOK_SECRET, delivery_id="del-A"),
             )
             r2 = client.post(
-                "/webhook/github",
+                "/webhook",
                 content=body,
                 headers=_sign_github(body, WEBHOOK_SECRET, delivery_id="del-B"),
             )
         assert r1.status_code == 200
-        assert r2.status_code == 200
+        assert r2.status_code == 409
+
+    def test_the_query_cannot_switch_the_provider_to_skip_the_check(self, client):
+        """?provider=gitea used to route around the GitHub-only dedupe."""
+        body = _push_body()
+        with patch("fraisier.webhook.get_config") as mock_cfg:
+            mock_cfg.side_effect = FileNotFoundError
+            r1 = client.post(
+                "/webhook",
+                content=body,
+                headers=_sign_github(body, WEBHOOK_SECRET, delivery_id="del-A"),
+            )
+            r2 = client.post(
+                "/webhook?provider=gitea",
+                content=body,
+                headers=_sign_github(body, WEBHOOK_SECRET, delivery_id="del-B"),
+            )
+        assert r1.status_code == 200
+        assert r2.status_code == 409
+
+    @pytest.mark.parametrize("provider", ["gitea", "gitlab", "bitbucket"])
+    def test_every_provider_rejects_a_replayed_body(
+        self, client, monkeypatch, provider
+    ):
+        monkeypatch.setenv("FRAISIER_GIT_PROVIDER", provider)
+        body = _push_body()
+        digest = hmac.new(WEBHOOK_SECRET.encode(), body, hashlib.sha256).hexdigest()
+        headers = {
+            "Content-Type": "application/json",
+            "X-Gitea-Signature": digest,
+            "X-Gitlab-Token": WEBHOOK_SECRET,
+            "X-Hub-Signature": "sha256=" + digest,
+        }
+        with patch("fraisier.webhook.get_config") as mock_cfg:
+            mock_cfg.side_effect = FileNotFoundError
+            r1 = client.post("/webhook", content=body, headers=headers)
+            r2 = client.post("/webhook", content=body, headers=headers)
+        assert r1.status_code == 200, r1.text
+        assert r2.status_code == 409
+
+    def test_a_body_refused_while_draining_is_accepted_on_retry(self, client):
+        body = _push_body()
+        headers = _sign_github(body, WEBHOOK_SECRET, delivery_id="del-drain")
+        draining = {"status": "draining", "branch": "main", "provider": "github"}
+        with (
+            patch("fraisier.webhook.get_config") as mock_cfg,
+            patch("fraisier.webhook.process_webhook_event", return_value=draining),
+        ):
+            mock_cfg.side_effect = FileNotFoundError
+            first = client.post("/webhook", content=body, headers=headers)
+        assert first.status_code == 503
+        with patch("fraisier.webhook.get_config") as mock_cfg:
+            mock_cfg.side_effect = FileNotFoundError
+            retry = client.post("/webhook", content=body, headers=headers)
+        assert retry.status_code == 200
 
     def test_missing_delivery_header_rejected_400(self, client):
         body = _push_body()
