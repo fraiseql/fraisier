@@ -127,14 +127,23 @@ def version_show(version_file: str) -> None:
     help="Path to pyproject.toml",
 )
 @click.option("--dry-run", is_flag=True, help="Show what would change")
-@click.option("--no-tag", is_flag=True, help="Skip git tag creation")
+@click.option(
+    "--no-tag",
+    is_flag=True,
+    help="Do not print the `fraisier version tag` step for the new version",
+)
 def version_bump(
     part: str,
     pyproject: str,
     dry_run: bool,
-    no_tag: bool,  # noqa: ARG001
+    no_tag: bool,
 ) -> None:
     """Bump project version in pyproject.toml (major, minor, or patch).
+
+    The bump is written to the file only: nothing is committed, so there is
+    no commit to tag yet. Unless --no-tag is given, the command prints the
+    `fraisier version tag` invocation that tags the version once it is
+    committed and pushed.
 
     \b
     Examples:
@@ -169,6 +178,14 @@ def version_bump(
     lock_warning = refresh_uv_lock(path.parent)
     if lock_warning:
         console.print(f"[yellow]Warning:[/yellow] {lock_warning}")
+    if not no_tag:
+        from fraisier.ship.tags import repair_command, tag_name
+
+        console.print(
+            f"Not tagged yet: commit and push the bump, then run "
+            f"`{repair_command(base=None, pyproject=pyproject, release=False)}` "
+            f"to tag {tag_name(result.version)}."
+        )
 
 
 @version_group.command(name="tag")
