@@ -1064,10 +1064,10 @@ fraisier version show --version-file /opt/my_api/version.json
 
 ### fraisier version bump
 
-Bump the semantic version. Creates a `.bak` backup of the version file.
+Bump the semantic version in `pyproject.toml` (and `uv.lock`'s copy of it).
 
 ```bash
-fraisier version bump major|minor|patch [--version-file PATH] [--dry-run] [--no-tag]
+fraisier version bump major|minor|patch [--pyproject PATH] [--dry-run] [--no-tag]
 ```
 
 **Arguments:**
@@ -1078,9 +1078,14 @@ fraisier version bump major|minor|patch [--version-file PATH] [--dry-run] [--no-
 
 | Option | Description |
 |--------|-------------|
-| `--version-file PATH` | Path to a custom `version.json` file |
+| `--pyproject PATH`, `-f` | Path to `pyproject.toml` (default: `pyproject.toml`) |
 | `--dry-run` | Show what the new version would be without writing |
-| `--no-tag` | Skip creating a git tag |
+| `--no-tag` | Do not print the `fraisier version tag` step |
+
+`version bump` only writes the file: nothing is committed, so there is no
+commit to tag yet. It prints the `fraisier version tag` command that tags the
+version once the bump is committed and pushed; `--no-tag` leaves that line out.
+`fraisier ship` commits, pushes and tags in one go.
 
 **Examples:**
 
@@ -1088,6 +1093,50 @@ fraisier version bump major|minor|patch [--version-file PATH] [--dry-run] [--no-
 fraisier version bump patch
 fraisier version bump minor --dry-run
 fraisier version bump major --no-tag
+```
+
+---
+
+### fraisier version tag
+
+Tag the commit where a version landed as `v<version>` (annotated). Safe to
+run any number of times: a version that already has a tag, locally or on
+`origin`, is skipped, and no existing tag is ever moved.
+
+```bash
+fraisier version tag [--ref REF] [--pyproject PATH] [--push] [--release] [--backfill] [--dry-run] [--no-fetch]
+```
+
+A version *lands* at the commit, on the first-parent history of `--ref`, where
+the `version` in `pyproject.toml` changes to it: the release commit of a
+direct push, or the squash, merge or rebased commit a release PR leaves on its
+base. Commits of a merged feature branch are never tagged.
+
+| Option | Description |
+|--------|-------------|
+| `--ref REF` | History to read (default: `origin/<ship.pr_base>`, else `origin/<current branch>`). A `origin/…` ref is fetched first |
+| `--pyproject PATH`, `-f` | `pyproject.toml` to follow; its repository is the one tagged (default: `pyproject.toml`) |
+| `--backfill` | Tag every version in the history that has no tag, not just the version at `--ref` |
+| `--push` | Push the tags this run created, in one `git push` (never forced, never other tags) |
+| `--release` | Create a GitHub Release per pushed tag: `gh release create v<version> --verify-tag --generate-notes`, notes starting at the previous tag. An existing release is skipped |
+| `--dry-run` | List the tags without creating, pushing or releasing anything |
+| `--no-fetch` | Use the local copy of `--ref` as it is |
+
+A version that lands more than once (a revert, a re-release) is tagged at its
+first appearance, with a warning naming the later commits. The command exits
+1 when a tag, the push or a release fails.
+
+**Examples:**
+
+```bash
+# What would be tagged on dev, from the first release on
+fraisier version tag --ref origin/dev --backfill --dry-run
+
+# Tag and push every missing version
+fraisier version tag --ref origin/dev --backfill --push
+
+# After a PR ship that did not wait for the merge
+fraisier version tag --push
 ```
 
 ---
@@ -1376,6 +1425,8 @@ fraisier ship patch|minor|major [OPTIONS]
 | `--skip-checks` | Skip pre-ship checks (lint, tests) |
 | `--version-file PATH` | Path to a custom `version.json` |
 | `--pyproject PATH` | Path to a custom `pyproject.toml` |
+| `--no-tag` | Do not tag the shipped version (overrides `ship.tag`) |
+| `--merge-timeout SECONDS` | With `--pr --auto-merge --wait-deploy`: how long to wait for the merge before tagging (default: 1800) |
 | `--format text\|json` | Output format. `json` is supported on `--dry-run` only; emits `{version: {old, new, bump_type}, dry_run: true, ...}`. |
 
 **Examples:**
@@ -1394,6 +1445,29 @@ fraisier ship major --dry-run
 fraisier ship patch --no-bump
 ```
 
+#### Tags
+
+`ship` tags the shipped version as `v<version>` (annotated) on the commit that
+lands it on the branch, unless `--no-tag` or `ship.tag: false`:
+
+- **Direct push** (no `--pr`): the release commit, pushed right after the
+  branch. With `--no-bump`, the commit where the version first appeared.
+- **PR**: the commit the merge leaves on the base branch, not the local
+  release commit, which a squash merge discards. `ship` creates it only when it
+  waits for the merge, i.e. with `--auto-merge --wait-deploy`: it polls the PR
+  (up to `--merge-timeout`), fetches the base, checks that `pyproject.toml` at
+  the merge commit has the shipped version, then tags and pushes. Otherwise it
+  prints the `fraisier version tag` command to run after the merge.
+
+A tag that already exists is left where it is. A failure to tag, push or
+release never fails the ship: it prints a warning and the exact
+`fraisier version tag` command that finishes the job.
+
+With `ship.github_release: true`, each pushed tag also gets a GitHub Release
+(`gh release create --verify-tag --generate-notes`). It is off by default
+because many projects already publish releases from a tag-push workflow, which
+the pushed tag triggers.
+
 ### The `ship:` block
 
 Checks run in two phases — `fix` before staging, then `validate` and `test`
@@ -1403,6 +1477,8 @@ together — and a failing phase aborts the ship before anything is committed.
 ship:
   pr_base: main            # PR target; also the base triggers compare against
   parallel: true
+  tag: true                # tag v<version> where the version lands (default)
+  github_release: false    # also `gh release create` each pushed tag
   checks:
     - name: ruff
       command: [uv, run, ruff, check, .]

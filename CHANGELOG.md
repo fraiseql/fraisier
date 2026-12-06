@@ -80,6 +80,35 @@ application as `www-data`, say) that triggers deploys through it needs
 - **Uploads that need sudo are staged in a private directory** created with
   `mktemp`, not at a predictable path under `/tmp`.
 
+### Added
+
+- **`fraisier ship` tags what it ships.** It used to create no tag at all, so
+  a tag-triggered release workflow never ran. The annotated `v<version>` tag
+  goes on the commit that lands the version on the branch: the release commit
+  of a direct push (pushed right after the branch), or, for `--pr`, the
+  squash/merge commit on the base, read from the PR once it has merged. `ship
+  --pr` waits for that merge only with `--auto-merge --wait-deploy` (up to the
+  new `--merge-timeout`, default 1800 s); otherwise it prints the command that
+  tags the version after the merge. An existing tag is never moved, and a
+  failure to tag never fails the ship: it warns with the repair command. Turn
+  it off with `--no-tag` or `ship.tag: false`.
+- **`fraisier version tag`** tags the commit where the version at `--ref`
+  landed, and with `--backfill` every untagged version in the first-parent
+  history. `--push` pushes the new tags (and only them) in one push,
+  `--dry-run` lists them. Idempotent: tagged versions are skipped, a version
+  that lands twice is tagged at its first appearance with a warning.
+- **GitHub Releases, opt-in**: `ship.github_release: true`, or `version tag
+  --release`, runs `gh release create v<version> --verify-tag
+  --generate-notes` after the tag is pushed, skipping an existing release.
+  Off by default, since a project may already release from its tags.
+
+### Fixed
+
+- **`fraisier version bump --no-tag` did nothing.** The flag was accepted
+  and ignored. `version bump` does not commit, so it cannot tag; it now
+  prints the `fraisier version tag` command to run once the bump has landed,
+  and `--no-tag` leaves that line out.
+
 ## [0.100.0] - 2026-11-13
 
 ### Changed
