@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -17,6 +18,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from fraisier.config import ShipConfig
+    from fraisier.ship.tags import TagPlan, VersionChange
 
 logger = logging.getLogger(__name__)
 
@@ -125,14 +127,23 @@ def version_show(version_file: str) -> None:
     help="Path to pyproject.toml",
 )
 @click.option("--dry-run", is_flag=True, help="Show what would change")
-@click.option("--no-tag", is_flag=True, help="Skip git tag creation")
+@click.option(
+    "--no-tag",
+    is_flag=True,
+    help="Do not print the `fraisier version tag` step for the new version",
+)
 def version_bump(
     part: str,
     pyproject: str,
     dry_run: bool,
-    no_tag: bool,  # noqa: ARG001
+    no_tag: bool,
 ) -> None:
     """Bump project version in pyproject.toml (major, minor, or patch).
+
+    The bump is written to the file only: nothing is committed, so there is
+    no commit to tag yet. Unless --no-tag is given, the command prints the
+    `fraisier version tag` invocation that tags the version once it is
+    committed and pushed.
 
     \b
     Examples:
@@ -167,6 +178,248 @@ def version_bump(
     lock_warning = refresh_uv_lock(path.parent)
     if lock_warning:
         console.print(f"[yellow]Warning:[/yellow] {lock_warning}")
+    if not no_tag:
+        from fraisier.ship.tags import repair_command, tag_name
+
+        console.print(
+            f"Not tagged yet: commit and push the bump, then run "
+            f"`{repair_command(base=None, pyproject=pyproject, release=False)}` "
+            f"to tag {tag_name(result.version)}."
+        )
+
+
+@version_group.command(name="tag")
+@click.option(
+    "--ref",
+    default=None,
+    help=(
+        "Branch whose first-parent history holds the releases "
+        "(default: origin/<ship.pr_base>, else origin/<current branch>)"
+    ),
+)
+@click.option(
+    "--pyproject",
+    "-f",
+    default="pyproject.toml",
+    help="Path to pyproject.toml (its repository is the one tagged)",
+)
+@click.option("--push", is_flag=True, help="Push the new tags to origin")
+@click.option(
+    "--release",
+    is_flag=True,
+    help="Create a GitHub Release for each pushed tag (gh release create)",
+)
+@click.option(
+    "--backfill",
+    is_flag=True,
+    help="Tag every version in the history that has no tag, not just the current one",
+)
+@click.option("--dry-run", is_flag=True, help="List the tags without creating them")
+@click.option("--no-fetch", is_flag=True, help="Do not fetch the ref from origin first")
+@click.pass_context
+def version_tag(
+    ctx: click.Context,
+    ref: str | None,
+    pyproject: str,
+    push: bool,
+    release: bool,
+    backfill: bool,
+    dry_run: bool,
+    no_fetch: bool,
+) -> None:
+    """Tag the commit where each version landed as v<version>.
+
+    A version lands at the first-parent commit of --ref where the version in
+    pyproject.toml changes to it: the release commit of a direct push, or
+    the squash/merge commit a release PR left on its base. Without
+    --backfill, only the version at --ref is considered; with it, every
+    version in the history is. A version that is already tagged (locally or
+    on origin) is skipped, and no existing tag is ever moved. A version that
+    appears twice is tagged at its first appearance, with a warning.
+
+    Without --ref, only commits on origin/<ship.pr_base> or origin's
+    default branch are tagged: a release commit that exists only on a
+    feature branch is skipped with a warning. An explicit --ref (a branch or
+    a commit SHA) tags what it names.
+
+    \b
+    Examples:
+        fraisier version tag --dry-run
+        fraisier version tag --push
+        fraisier version tag --ref origin/dev --backfill --dry-run
+        fraisier version tag --ref origin/dev --backfill --push
+        fraisier version tag --push --release
+    """
+    from fraisier.ship import tags as t
+
+    try:
+        repo, relpath = t.locate_pyproject(Path(pyproject))
+    except (t.TaggingError, ValueError) as exc:
+        console.print(f"[red]Error:[/red] {pyproject}: {exc}")
+        raise SystemExit(1) from None
+
+    config = ctx.obj.get("config") if ctx.obj else None
+    pr_base = config.ship.pr_base if config else None
+    guarded = ref is None
+    if ref is None:
+        base = pr_base or _current_branch_in(repo)
+        if base is None:
+            console.print(
+                "[red]Error:[/red] no --ref, no ship.pr_base and no current branch"
+            )
+            raise SystemExit(1)
+        ref = f"origin/{base}"
+
+    if not no_fetch and ref.startswith("origin/"):
+        problem = t.fetch_branch(repo, ref.removeprefix("origin/"))
+        if problem:
+            console.print(
+                f"[yellow]Warning:[/yellow] could not fetch {ref}: {problem}; "
+                "using the local copy."
+            )
+
+    try:
+        t.resolve_commit(repo, ref)
+        changes = t.version_changes(repo, ref, relpath)
+        existing = t.existing_tags(repo)
+    except t.TaggingError as exc:
+        console.print(f"[red]Error:[/red] {exc}")
+        raise SystemExit(1) from None
+
+    if backfill:
+        plan = t.plan_backfill(changes, existing)
+    else:
+        current = t.version_at(repo, ref, relpath)
+        if current is None:
+            console.print(f"[red]Error:[/red] no version in {relpath} at {ref}")
+            raise SystemExit(1)
+        plan = t.plan_current(changes, current, existing)
+        if plan.already_tagged:
+            console.print(f"{t.tag_name(current)} (the version at {ref}) is tagged.")
+
+    _print_duplicates(plan, changes)
+    if guarded and plan.to_create:
+        plan.to_create = _on_release_branches(
+            repo, plan.to_create, pr_base, ref, pyproject=pyproject, release=release
+        )
+    subjects = t.commit_subjects(repo, [c.sha for c in plan.to_create])
+    verb = "Would tag" if dry_run else "Tagging"
+    for change in plan.to_create:
+        console.print(
+            f"{verb} {t.tag_name(change.version)} at {change.sha[:12]} "
+            f"{subjects.get(change.sha, '')}"
+        )
+    if backfill:
+        console.print(
+            f"{len(plan.to_create)} tag(s) to create, "
+            f"{len(plan.already_tagged)} version(s) already tagged, "
+            f"{len(changes)} version change(s) on {ref}."
+        )
+    if dry_run:
+        if push and plan.to_create:
+            console.print(f"Would push {len(plan.to_create)} tag(s) to origin.")
+        if release:
+            console.print("Would create a GitHub Release for each pushed tag.")
+        return
+
+    failed = False
+    created: list[str] = []
+    for change in plan.to_create:
+        try:
+            t.create_tag(repo, change.version, change.sha)
+            created.append(change.version)
+        except t.TaggingError as exc:
+            console.print(f"[yellow]Warning:[/yellow] {exc}")
+            failed = True
+    if created:
+        success(f"Created {len(created)} tag(s)")
+
+    pushed = False
+    if push and created:
+        try:
+            t.push_tags(repo, created)
+            pushed = True
+            success(f"Pushed {len(created)} tag(s) to origin")
+        except t.TaggingError as exc:
+            console.print(f"[red]Push failed:[/red] {exc}")
+            failed = True
+    elif created:
+        console.print("Tags are local; push them with --push.")
+
+    if release:
+        targets = list(created) if pushed else []
+        if not backfill and plan.already_tagged:
+            targets += plan.already_tagged
+        if created and not pushed:
+            console.print(
+                "[yellow]Warning:[/yellow] --release needs the tags on GitHub; "
+                "pass --push to release the new ones."
+            )
+        for version in targets:
+            if not t.create_github_release(repo, version, console):
+                failed = True
+
+    if failed:
+        raise SystemExit(1)
+
+
+def _on_release_branches(
+    repo: Path,
+    candidates: list[VersionChange],
+    pr_base: str | None,
+    ref: str,
+    *,
+    pyproject: str,
+    release: bool,
+) -> list[VersionChange]:
+    """Keep the commits on ``origin/<ship.pr_base>`` or origin's default branch.
+
+    Applies when ``--ref`` was not given, so the history read is the
+    current branch's: a release commit on a feature branch is skipped with a
+    warning naming the command that tags it anyway (an explicit ``--ref``).
+    """
+    from fraisier.ship import tags as t
+
+    branches = t.release_branches(repo, pr_base)
+    if ref.removeprefix("origin/") in branches:
+        return candidates
+    kept = []
+    for change in candidates:
+        if t.release_branch_of(repo, change.sha, branches) is not None:
+            kept.append(change)
+            continue
+        repair = t.repair_command(
+            base=None, ref=change.sha, pyproject=pyproject, release=release
+        )
+        console.print(t.off_release_branch_note(change.sha, branches, repair))
+    return kept
+
+
+def _print_duplicates(plan: TagPlan, changes: list[VersionChange]) -> None:
+    """Warn about every version that lands more than once."""
+    first: dict[str, str] = {}
+    for change in changes:
+        first.setdefault(change.version, change.sha)
+    for version, later in plan.duplicates.items():
+        console.print(
+            f"[yellow]Warning:[/yellow] v{version} lands {len(later) + 1} times; "
+            f"using the first ({first[version][:12]}), ignoring "
+            f"{', '.join(s[:12] for s in later)}"
+        )
+
+
+def _current_branch_in(repo: Path) -> str | None:
+    """Return *repo*'s current branch, or None on detached HEAD."""
+    import subprocess
+
+    result = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "--abbrev-ref", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    branch = result.stdout.strip() if result.returncode == 0 else ""
+    return branch if branch and branch != "HEAD" else None
 
 
 @main.command(name="ship")
@@ -217,6 +470,20 @@ def version_bump(
     ),
 )
 @click.option(
+    "--no-tag",
+    is_flag=True,
+    help="Do not tag the shipped version (overrides ship.tag in fraises.yaml)",
+)
+@click.option(
+    "--merge-timeout",
+    type=int,
+    default=1800,
+    help=(
+        "With --pr --auto-merge --wait-deploy: seconds to wait for the PR to "
+        "merge before tagging (default: 1800)"
+    ),
+)
+@click.option(
     "--format",
     "fmt",
     type=click.Choice(["text", "json"]),
@@ -237,9 +504,11 @@ def ship(
     deploy_timeout: int,
     auto_merge: bool,
     merge_method: str | None,
+    no_tag: bool,
+    merge_timeout: int,
     fmt: str,
 ) -> None:
-    """Bump version, commit, push, and deploy in one step.
+    """Bump version, commit, push, tag, and deploy in one step.
 
     \b
     Examples:
@@ -258,12 +527,22 @@ def ship(
         --auto-merge       Enable GitHub auto-merge. Requires either
                            --pr (to create the PR first) or an existing
                            PR for HEAD.
-        --wait-deploy      Block until the deploy webhook reports
-                           success. Implies --auto-merge when paired
-                           with --pr — it won't return until the PR is
-                           merged AND the resulting deploy lands.
+        --wait-deploy      Block until the deploy reports success. With
+                           --pr and --auto-merge, first wait (up to
+                           --merge-timeout) for the PR to merge, then
+                           tag the merge commit.
         --no-deploy        Skip the deploy step entirely; useful for
                            tag-only releases.
+        --no-tag           Do not create the v<version> tag.
+
+    \b
+    Tagging (ship.tag, default true):
+        Without --pr, v<version> is tagged on the release commit and
+        pushed right after the branch. With --pr, the tag belongs on the
+        commit the merge leaves on the base branch, so it is created only
+        when ship waits for the merge (--auto-merge --wait-deploy);
+        otherwise ship prints the `fraisier version tag` command to run
+        after the merge. A tagging failure never fails the ship.
         --no-bump          Re-ship the current version without bumping.
                            Cannot combine with a bump-type argument.
     """
@@ -295,6 +574,13 @@ def ship(
     resolved_merge_method = merge_method or (
         ship_config.merge_method if ship_config else "squash"
     )
+    tagging = _ShipTagging(
+        enabled=not no_tag and (ship_config.tag if ship_config else True),
+        github_release=ship_config.github_release if ship_config else False,
+        pyproject=pyproject,
+        merge_timeout=merge_timeout,
+        pr_base=ship_config.pr_base if ship_config else None,
+    )
 
     if no_bump:
         if dry_run:
@@ -308,6 +594,7 @@ def ship(
                 auto_merge=resolved_auto_merge,
                 merge_method=resolved_merge_method,
                 bare_repo_skip=_resolve_bare_repo_skip() if not no_deploy else None,
+                tagging=tagging,
             )
             return
 
@@ -324,6 +611,7 @@ def ship(
             label=f"v{current_version} (no bump)",
             expected_base_version=current_version,
             bump_kind=None,
+            tagging=tagging,
         )
         return
 
@@ -346,6 +634,7 @@ def ship(
                     "no_deploy": no_deploy,
                     "auto_merge": resolved_auto_merge,
                     "merge_method": resolved_merge_method,
+                    "tag": tagging.enabled,
                 },
                 indent=2,
             )
@@ -365,6 +654,7 @@ def ship(
             auto_merge=resolved_auto_merge,
             merge_method=resolved_merge_method,
             bare_repo_skip=_resolve_bare_repo_skip() if not no_deploy else None,
+            tagging=tagging,
         )
         return
 
@@ -399,6 +689,7 @@ def ship(
         expected_base_version=current_version,
         bump_kind=bump_type,
         apply_bump=_apply_bump,
+        tagging=tagging,
     )
 
 
@@ -417,8 +708,9 @@ def _ship_commit_push_deploy(
     expected_base_version: str,
     bump_kind: str | None,
     apply_bump: Callable[[], None] | None = None,
+    tagging: _ShipTagging | None = None,
 ) -> None:
-    """Run the commit-push-PR-deploy sequence."""
+    """Run the commit-push-PR-tag-deploy sequence."""
     # #232: race base is the PR target when --pr is set (origin/<pr_base> moves
     # while we run CI), else the current branch (operator pushes the current
     # branch and the webhook reads pyproject.toml from it).
@@ -437,6 +729,7 @@ def _ship_commit_push_deploy(
         trigger_base=resolved_pr_base,
     )
 
+    pr_url: str | None = None
     if create_pr:
         pr_url = _ship_create_pr(version, pr_base, ship_config)
         if auto_merge and pr_url:
@@ -446,10 +739,165 @@ def _ship_commit_push_deploy(
 
     success(f"Shipped {label}")
 
+    if tagging is not None and tagging.enabled:
+        _ship_tag(
+            version,
+            tagging,
+            via_pr=create_pr or auto_merge,
+            pr_url=pr_url,
+            pr_created=pr_url is not None or not create_pr,
+            wait_for_merge=auto_merge and wait_deploy,
+            base=resolved_pr_base,
+            bumped=bump_kind is not None,
+        )
+
     if not no_deploy:
         _trigger_deploy_for_current_branch(
             wait_deploy, deploy_timeout, no_bump=bump_kind is None
         )
+
+
+@dataclass(frozen=True)
+class _ShipTagging:
+    """How ``fraisier ship`` tags the version it ships."""
+
+    enabled: bool
+    github_release: bool
+    pyproject: str
+    merge_timeout: int
+    #: ``ship.pr_base``: with origin's default branch, where a tag may go.
+    pr_base: str | None = None
+
+
+def _ship_tag(
+    version: str,
+    tagging: _ShipTagging,
+    *,
+    via_pr: bool,
+    pr_url: str | None,
+    pr_created: bool,
+    wait_for_merge: bool,
+    base: str | None,
+    bumped: bool,
+) -> None:
+    """Tag ``v<version>`` on the commit that landed it; never fails the ship.
+
+    Direct push: the release commit just pushed (for ``--no-bump``, the
+    first-parent commit where the version first appeared). PR: the commit
+    the merge left on the base branch, read from the host once the PR has
+    merged — which needs ``--auto-merge --wait-deploy``; otherwise this only
+    prints the command that tags it later.
+
+    Either way the commit must be on ``origin/<ship.pr_base>`` or origin's
+    default branch: a release pushed to a feature branch, or merged into
+    some other branch, is not tagged (the warning names the command that
+    tags it anyway).
+    """
+    from fraisier.ship import tags as t
+
+    if not via_pr:
+        base = _current_branch()
+    repair = t.repair_command(
+        base=base, pyproject=tagging.pyproject, release=tagging.github_release
+    )
+    name = t.tag_name(version)
+
+    if via_pr and not (wait_for_merge and pr_created):
+        console.print(
+            f"Tag {name} goes on the commit the PR merge leaves on "
+            f"{base or 'its base branch'}, so it is not created now. "
+            f"After the merge, run:\n    {repair}"
+        )
+        return
+
+    try:
+        repo, relpath = t.locate_pyproject(Path(tagging.pyproject))
+        if via_pr:
+            from fraisier.ship.pr import wait_for_merge as wait
+
+            state = wait(console, pr_url=pr_url, timeout=tagging.merge_timeout)
+            if state is None or state.merge_commit is None:
+                console.print(
+                    f"[bold yellow]Warning: tag {name} was not created[/bold yellow]"
+                    f" (the PR has not merged). After the merge, run:\n    {repair}"
+                )
+                return
+            if base is None and state.base:
+                base = state.base
+                repair = t.repair_command(
+                    base=base,
+                    pyproject=tagging.pyproject,
+                    release=tagging.github_release,
+                )
+            sha = state.merge_commit
+            if base:
+                problem = t.fetch_branch(repo, base)
+                if problem:
+                    raise t.TaggingError(f"could not fetch origin/{base}: {problem}")
+                if not t.is_ancestor(repo, sha, f"origin/{base}"):
+                    raise t.TaggingError(
+                        f"merge commit {sha[:12]} is not on origin/{base}"
+                    )
+            if not bumped:
+                landing_ref = f"origin/{base}" if base else sha
+                sha = _landing_commit(repo, relpath, version, landing_ref)
+        elif bumped:
+            sha = t.resolve_commit(repo, "HEAD")
+        else:
+            sha = _landing_commit(repo, relpath, version, "HEAD")
+        if sha is None:
+            console.print(f"Tag {name} already exists, not moved")
+            return
+        branches = t.release_branches(repo, tagging.pr_base)
+        if t.release_branch_of(repo, sha, branches) is None:
+            console.print(
+                t.off_release_branch_note(
+                    sha,
+                    branches,
+                    t.repair_command(
+                        base=None,
+                        ref=sha,
+                        pyproject=tagging.pyproject,
+                        release=tagging.github_release,
+                    ),
+                )
+            )
+            return
+        t.tag_release(
+            repo,
+            relpath,
+            version,
+            sha,
+            console,
+            github_release=tagging.github_release,
+            repair=repair,
+        )
+    except Exception as exc:
+        # Broad on purpose: tagging runs after the ship succeeded, and nothing
+        # it raises may turn that success into a failure (the repair command
+        # below finishes the job).
+        console.print(
+            f"[bold yellow]Warning: tag {name} was not created:[/bold yellow] {exc}\n"
+            f"  The ship itself succeeded. Create the tag with:\n    {repair}"
+        )
+
+
+def _landing_commit(repo: Path, relpath: str, version: str, ref: str) -> str | None:
+    """Return the first-parent commit of *ref* that landed *version*.
+
+    None when ``v<version>`` is already tagged. Used by ``ship --no-bump``,
+    whose own commit does not change the version.
+    """
+    from fraisier.ship import tags as t
+
+    plan = t.plan_current(
+        t.version_changes(repo, ref, relpath), version, t.existing_tags(repo)
+    )
+    if plan.already_tagged:
+        return None
+    if not plan.to_create:
+        raise t.TaggingError(f"no commit on {ref} sets version {version}")
+    return plan.to_create[0].sha
 
 
 def _read_current_version(pyproject_path: Path) -> str:
@@ -490,6 +938,7 @@ def _ship_dry_run(
     auto_merge: bool = False,
     merge_method: str = "squash",
     bare_repo_skip: Path | None = None,
+    tagging: _ShipTagging | None = None,
 ) -> None:
     """Print dry-run plan for ship."""
     console.print(f"[cyan]DRY RUN:[/cyan] Would ship v{new}")
@@ -505,6 +954,7 @@ def _ship_dry_run(
         console.print(f"  PR: create against {base or '<default branch>'}")
     if auto_merge:
         console.print(f"  Auto-merge: enable ({merge_method})")
+    _print_tag_note(tagging, create_pr or auto_merge)
     if not no_deploy:
         _print_deploy_note(bare_repo_skip)
 
@@ -519,6 +969,7 @@ def _ship_dry_run_no_bump(
     auto_merge: bool = False,
     merge_method: str = "squash",
     bare_repo_skip: Path | None = None,
+    tagging: _ShipTagging | None = None,
 ) -> None:
     """Print dry-run plan for ship --no-bump."""
     console.print(f"[cyan]DRY RUN:[/cyan] Would ship v{current_version} (no bump)")
@@ -534,8 +985,20 @@ def _ship_dry_run_no_bump(
         console.print(f"  PR: create against {base or '<default branch>'}")
     if auto_merge:
         console.print(f"  Auto-merge: enable ({merge_method})")
+    _print_tag_note(tagging, create_pr or auto_merge)
     if not no_deploy:
         _print_deploy_note(bare_repo_skip)
+
+
+def _print_tag_note(tagging: _ShipTagging | None, via_pr: bool) -> None:
+    if tagging is None:
+        return
+    if not tagging.enabled:
+        console.print("  Tag: skip (--no-tag or ship.tag: false)")
+    elif via_pr:
+        console.print("  Tag: v<version> on the merge commit, once the PR merges")
+    else:
+        console.print("  Tag: v<version> on the release commit, pushed")
 
 
 def _print_deploy_note(bare_repo_skip: Path | None) -> None:

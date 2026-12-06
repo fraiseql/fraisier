@@ -7,12 +7,32 @@ configured git provider.  Adding support for a new provider means subclassing
 
 from __future__ import annotations
 
+import json
 import subprocess
+import time
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from rich.console import Console
+
+
+@dataclass(frozen=True)
+class PRMergeState:
+    """Where a PR stands: ``state`` is the host's word (OPEN, MERGED, CLOSED)."""
+
+    state: str
+    merge_commit: str | None = None
+    base: str | None = None
+    #: Auto-merge is enabled: an OPEN PR will merge by itself.
+    auto_merge: bool = False
+
+    @property
+    def merged(self) -> bool:
+        return self.state == "MERGED" and bool(self.merge_commit)
 
 
 # ---------------------------------------------------------------------------
@@ -36,6 +56,15 @@ class PRBackend(ABC):
         self, pr_url: str, merge_method: str, console: Console
     ) -> None:
         """Enable auto-merge on the given PR URL."""
+
+    def merge_state(self, pr_url: str | None) -> PRMergeState | None:
+        """Return the PR's state, or None when the host cannot say.
+
+        *pr_url* None means the current branch's PR. Not abstract: a provider
+        without support simply never reports a merge.
+        """
+        del pr_url
+        return None
 
 
 class GitHubPRBackend(PRBackend):
@@ -102,6 +131,34 @@ class GitHubPRBackend(PRBackend):
             console.print(
                 f"[yellow]Auto-merge not enabled:[/yellow] {result.stderr.strip()}"
             )
+
+    def merge_state(self, pr_url: str | None) -> PRMergeState | None:
+        cmd = ["gh", "pr", "view"]
+        if pr_url:
+            cmd.append(pr_url)
+        cmd += ["--json", "state,mergeCommit,baseRefName,autoMergeRequest"]
+        try:
+            result = subprocess.run(
+                cmd, capture_output=True, text=True, check=False, timeout=60
+            )
+        except OSError, subprocess.SubprocessError:
+            return None
+        if result.returncode != 0:
+            return None
+        try:
+            data = json.loads(result.stdout)
+        except ValueError:
+            return None
+        if not isinstance(data, dict):
+            return None
+        commit = data.get("mergeCommit")
+        sha = commit.get("oid") if isinstance(commit, dict) else None
+        return PRMergeState(
+            state=str(data.get("state", "")),
+            merge_commit=sha or None,
+            base=data.get("baseRefName") or None,
+            auto_merge=bool(data.get("autoMergeRequest")),
+        )
 
 
 class UnimplementedPRBackend(PRBackend):
@@ -207,3 +264,60 @@ def enable_auto_merge(
     if target is None:
         return
     resolved.enable_auto_merge(target, merge_method, console)
+
+
+def wait_for_merge(
+    console: Console,
+    *,
+    pr_url: str | None = None,
+    timeout: float,
+    interval: float = 15.0,
+    backend: PRBackend | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+) -> PRMergeState | None:
+    """Poll until the PR is merged; return its state, or None if it never is.
+
+    None covers a PR that was closed unmerged, an open PR without auto-merge
+    (it would never merge by itself, so there is no point waiting), one still
+    open after *timeout* seconds, and a host that cannot report merges. The
+    reason is printed.
+
+    Args:
+        console: Rich console for output.
+        pr_url: The PR, or None for the current branch's PR.
+        timeout: Seconds to wait in all.
+        interval: Seconds between two polls.
+        backend: Override the provider backend (used in tests).
+        sleep: Override ``time.sleep`` (used in tests).
+        clock: Override ``time.monotonic`` (used in tests).
+    """
+    resolved = backend or _resolve_backend()
+    deadline = clock() + timeout
+    console.print(
+        f"Waiting for {pr_url or 'the PR'} to merge (up to {timeout:.0f}s)..."
+    )
+    while True:
+        state = resolved.merge_state(pr_url)
+        if state is None:
+            console.print("[yellow]Could not read the PR's merge state.[/yellow]")
+            return None
+        if state.merged:
+            return state
+        if state.state == "CLOSED":
+            console.print("[yellow]The PR was closed without merging.[/yellow]")
+            return None
+        if not state.auto_merge:
+            # Nothing will merge it: waiting would only sit out the timeout.
+            console.print(
+                "[yellow]auto-merge is not enabled on the PR; "
+                "not waiting for the merge.[/yellow]"
+            )
+            return None
+        if clock() + interval > deadline:
+            console.print(
+                f"[yellow]The PR is still {state.state.lower() or 'open'} "
+                f"after {timeout:.0f}s.[/yellow]"
+            )
+            return None
+        sleep(interval)

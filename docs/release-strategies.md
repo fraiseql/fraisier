@@ -158,6 +158,33 @@ won't — that deploy happens separately when its PR merges.
 
 ---
 
+## Tags and GitHub Releases
+
+Per-PR releases are tagged by `fraisier ship` itself: `v<version>` goes on
+the commit that lands the version on the base branch. In a PR flow that is
+the squash (or merge) commit, which only exists once the PR has merged, so
+`ship` tags it when it waits for the merge (`--auto-merge --wait-deploy`) and
+otherwise prints the command to run afterwards:
+
+```bash
+fraisier version tag --ref origin/dev --push
+```
+
+The same command repairs a history shipped without tags:
+`--backfill --dry-run` lists every version on the branch that has no tag, and
+`--backfill --push` creates and pushes them in one go. Existing tags are
+never moved.
+
+A pushed tag triggers any tag-push workflow you already have (e.g. one that
+builds a GitHub Release). If you have none, `ship.github_release: true` (or
+`fraisier version tag --release`) creates the release with `gh`.
+
+With release-please, release-please creates the tag and the release when its
+release PR merges; set `ship.tag: false` (or pass `--no-tag`) so the
+`--no-bump` ships do not try.
+
+---
+
 ## Interaction with `fraisier sync`
 
 `fraisier sync` propagates changes between environment branches

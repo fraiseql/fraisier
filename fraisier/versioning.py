@@ -398,6 +398,17 @@ def sync_version_to_targets(version: str, sync_config: VersionSyncConfig) -> Non
             backup_path.unlink(missing_ok=True)
 
 
+def pyproject_version_from_text(content: str) -> str | None:
+    """Return the ``version`` that :func:`read_pyproject_version` would read.
+
+    The same first ``version = "..."`` line, from pyproject.toml text that
+    did not come from a file (e.g. ``git show <ref>:pyproject.toml``), or
+    None when there is none.
+    """
+    m = _PYPROJECT_VERSION_RE.search(content)
+    return m.group(2) if m else None
+
+
 def read_pyproject_version(pyproject_path: Path) -> str:
     """Read the version string from a pyproject.toml file.
 

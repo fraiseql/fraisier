@@ -32,6 +32,11 @@ _ADDED_IN_18 = frozenset(
 )
 
 
+#: Keywords a later libpq release added (``oauth_ca_file`` reached GitHub's
+#: runners first; archbox's libpq 18.6 lacks it). Any libpq may lack them.
+_ADDED_LATER = frozenset({"oauth_ca_file"})
+
+
 class _Option(ctypes.Structure):
     _fields_ = [
         ("keyword", ctypes.c_char_p),
@@ -74,7 +79,7 @@ def test_every_installed_keyword_is_mapped_or_refused_identically():
 
 def test_the_installed_libpq_lacks_only_keywords_added_in_18():
     version, installed = _installed()
-    allowed_missing = _ADDED_IN_18 if version < 180000 else frozenset()
+    allowed_missing = (_ADDED_IN_18 if version < 180000 else frozenset()) | _ADDED_LATER
 
     missing = (_KEYWORD_ENV.keys() | _NO_ENV) - installed.keys()
 

@@ -12,6 +12,9 @@ from fraisier.config import FraisierConfig, reset_config
 from fraisier.database import FraisierDB
 from fraisier.dbops._url import replace_db_name
 from tests.fixtures.git_env import git_deploy_env as git_deploy_env  # noqa: PLC0414
+from tests.fixtures.ship_repo import fake_gh as fake_gh  # noqa: PLC0414
+from tests.fixtures.ship_repo import git_identity as git_identity  # noqa: PLC0414
+from tests.fixtures.ship_repo import ship_repo as ship_repo  # noqa: PLC0414
 
 if TYPE_CHECKING:
     from pathlib import Path

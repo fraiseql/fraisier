@@ -704,6 +704,11 @@ class ShipConfig:
     parallel: bool = True
     auto_merge: bool = False
     merge_method: str = "squash"
+    #: Tag the commit that lands each shipped version as ``v<version>``.
+    tag: bool = True
+    #: After pushing a tag, create its GitHub Release (``gh release create``).
+    #: Off by default: many projects already release from a tag-push workflow.
+    github_release: bool = False
 
 
 @dataclass

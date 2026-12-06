@@ -151,6 +151,7 @@ SUBCOMMAND_CONFIG_SECTIONS: dict[str, frozenset[ConfigPath]] = {
     "scheduled-install": frozenset({_ENV_FULL}),  # reads env.app_path + env.jobs.*
     "setup": frozenset({_ENV_FULL}),
     "ship": frozenset({_SHIP, _GIT}),
+    "version tag": frozenset({_SHIP}),
     "stats": frozenset(),  # reads deployment DB
     "status": frozenset({_ENV_FULL}),  # may show any field
     "status-all": frozenset(),  # walks deployment DB only

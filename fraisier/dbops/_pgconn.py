@@ -68,6 +68,7 @@ _KEYWORD_ENV: dict[str, str] = {
     "gssdelegation": "PGGSSDELEGATION",
     "target_session_attrs": "PGTARGETSESSIONATTRS",
     "load_balance_hosts": "PGLOADBALANCEHOSTS",
+    "oauth_ca_file": "PGOAUTHCAFILE",
 }
 ENV_KEYWORD = {var: key for key, var in _KEYWORD_ENV.items()}
 
