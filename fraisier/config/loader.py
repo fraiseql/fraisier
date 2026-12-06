@@ -475,6 +475,8 @@ class FraisierConfig:
             parallel=raw.get("parallel", True),
             auto_merge=raw.get("auto_merge", False),
             merge_method=raw.get("merge_method", "squash"),
+            tag=raw.get("tag", True),
+            github_release=raw.get("github_release", False),
         )
 
     @property

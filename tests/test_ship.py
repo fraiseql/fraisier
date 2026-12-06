@@ -1755,6 +1755,9 @@ class TestShipVersionRace:
                 "ship",
                 "patch",
                 "--no-deploy",
+                # The race check is under test; tagging would warn about
+                # the mocked git, so it is turned off.
+                "--no-tag",
                 "--pyproject",
                 str(tmp_path / "pyproject.toml"),
             ],
