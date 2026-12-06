@@ -225,7 +225,7 @@ class TestWaitForMerge:
 
     def test_returns_the_merge_once_merged(self):
         merged = PRMergeState("MERGED", "abc", "dev")
-        backend = self._backend(PRMergeState("OPEN"), merged)
+        backend = self._backend(PRMergeState("OPEN", auto_merge=True), merged)
         sleeps: list[float] = []
 
         state = wait_for_merge(
@@ -256,7 +256,7 @@ class TestWaitForMerge:
             MagicMock(),
             timeout=60,
             interval=10,
-            backend=self._backend(PRMergeState("OPEN")),
+            backend=self._backend(PRMergeState("OPEN", auto_merge=True)),
             sleep=lambda _: None,
             clock=lambda: next(now),
         )
@@ -278,7 +278,7 @@ class TestWaitForMerge:
             "view",
             "https://x/pull/1",
             "--json",
-            "state,mergeCommit,baseRefName",
+            "state,mergeCommit,baseRefName,autoMergeRequest",
         ]
 
     @patch("fraisier.ship.pr.subprocess.run")
@@ -287,7 +287,7 @@ class TestWaitForMerge:
             returncode=0, stdout='{"state":"OPEN","mergeCommit":null}'
         )
         state = GitHubPRBackend().merge_state(None)
-        assert state == PRMergeState("OPEN", None, None)
+        assert state == PRMergeState("OPEN", None, None, auto_merge=False)
         assert state is not None
         assert not state.merged
 
@@ -295,3 +295,28 @@ class TestWaitForMerge:
     def test_github_merge_state_failure(self, mock_run):
         mock_run.return_value = MagicMock(returncode=1, stdout="", stderr="boom")
         assert GitHubPRBackend().merge_state(None) is None
+
+    def test_open_pr_without_auto_merge_gives_none_at_once(self):
+        slept: list[float] = []
+        console = MagicMock()
+
+        state = wait_for_merge(
+            console,
+            timeout=1800,
+            backend=self._backend(PRMergeState("OPEN", auto_merge=False)),
+            sleep=slept.append,
+        )
+
+        assert state is None
+        assert slept == []
+        assert "auto-merge is not enabled" in str(console.print.call_args)
+
+    @patch("fraisier.ship.pr.subprocess.run")
+    def test_github_merge_state_reads_auto_merge(self, mock_run):
+        mock_run.return_value = MagicMock(
+            returncode=0,
+            stdout='{"state":"OPEN","mergeCommit":null,'
+            '"autoMergeRequest":{"mergeMethod":"SQUASH"}}',
+        )
+        state = GitHubPRBackend().merge_state(None)
+        assert state == PRMergeState("OPEN", None, None, auto_merge=True)

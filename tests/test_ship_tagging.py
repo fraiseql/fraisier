@@ -6,6 +6,7 @@ Every repository here is a temporary clone of a temporary bare origin, and
 
 from __future__ import annotations
 
+import time
 from typing import TYPE_CHECKING
 
 from click.testing import CliRunner
@@ -332,3 +333,36 @@ class TestReleaseBranchGuard:
         merged = ship_repo.remote_head("staging")
         assert ship_repo.remote_tags() == {}
         assert f"fraisier version tag --ref {merged} --push" in result.output
+
+
+class TestAutoMergeCheck:
+    def test_no_wait_when_auto_merge_is_not_enabled(
+        self, ship_repo, fake_gh, monkeypatch
+    ):
+        ship_repo.git("checkout", "-q", "-b", "feat/thing")
+        ship_repo.other_commit("thing")
+        fake_gh.update(merge="refuse")
+
+        started = time.monotonic()
+        result = _ship(
+            ship_repo,
+            monkeypatch,
+            "patch",
+            "--pr",
+            "--pr-base",
+            "main",
+            "--auto-merge",
+            "--wait-deploy",
+            "--no-deploy",
+            # Bounds the test if the check regresses: it would poll for 30 s.
+            "--merge-timeout",
+            "30",
+        )
+        elapsed = time.monotonic() - started
+
+        assert result.exit_code == 0, result.output
+        assert elapsed < 20  # did not sit out the merge timeout
+        assert len([c for c in fake_gh.calls if c[:2] == ["pr", "view"]]) == 1
+        assert "auto-merge is not enabled" in result.output
+        assert "fraisier version tag --ref origin/main --push" in result.output
+        assert ship_repo.remote_tags() == {}

@@ -27,6 +27,8 @@ class PRMergeState:
     state: str
     merge_commit: str | None = None
     base: str | None = None
+    #: Auto-merge is enabled: an OPEN PR will merge by itself.
+    auto_merge: bool = False
 
     @property
     def merged(self) -> bool:
@@ -134,7 +136,7 @@ class GitHubPRBackend(PRBackend):
         cmd = ["gh", "pr", "view"]
         if pr_url:
             cmd.append(pr_url)
-        cmd += ["--json", "state,mergeCommit,baseRefName"]
+        cmd += ["--json", "state,mergeCommit,baseRefName,autoMergeRequest"]
         try:
             result = subprocess.run(
                 cmd, capture_output=True, text=True, check=False, timeout=60
@@ -155,6 +157,7 @@ class GitHubPRBackend(PRBackend):
             state=str(data.get("state", "")),
             merge_commit=sha or None,
             base=data.get("baseRefName") or None,
+            auto_merge=bool(data.get("autoMergeRequest")),
         )
 
 
@@ -275,8 +278,10 @@ def wait_for_merge(
 ) -> PRMergeState | None:
     """Poll until the PR is merged; return its state, or None if it never is.
 
-    None covers a PR that was closed unmerged, one still open after *timeout*
-    seconds, and a host that cannot report merges. The reason is printed.
+    None covers a PR that was closed unmerged, an open PR without auto-merge
+    (it would never merge by itself, so there is no point waiting), one still
+    open after *timeout* seconds, and a host that cannot report merges. The
+    reason is printed.
 
     Args:
         console: Rich console for output.
@@ -301,6 +306,13 @@ def wait_for_merge(
             return state
         if state.state == "CLOSED":
             console.print("[yellow]The PR was closed without merging.[/yellow]")
+            return None
+        if not state.auto_merge:
+            # Nothing will merge it: waiting would only sit out the timeout.
+            console.print(
+                "[yellow]auto-merge is not enabled on the PR; "
+                "not waiting for the merge.[/yellow]"
+            )
             return None
         if clock() + interval > deadline:
             console.print(

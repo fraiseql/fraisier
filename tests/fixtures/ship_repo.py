@@ -5,8 +5,9 @@ pushes go to that bare repository, never anywhere else. The fake ``gh`` on
 PATH records every call and answers from a small JSON state file:
 
 - ``pr create`` prints a PR URL;
-- ``pr merge --auto --<method>`` merges (unless the state says
-  ``"merge": "never"``) the pushed branch on ``origin`` the
+- ``pr merge --auto --<method>`` enables auto-merge and merges (unless the
+  state says ``"merge": "never"``: enabled, never merges; or ``"refuse"``:
+  gh fails and auto-merge stays off) the pushed branch on ``origin`` the
   way GitHub would (a squash commit, a merge commit, or a rebase) from a
   separate clone, so the commit that lands on the base is not the local one;
 - ``pr view --json ...`` reports the PR as MERGED with that commit;
@@ -60,6 +61,11 @@ if args[:2] == ["pr", "create"]:
     print(url)
 elif args[:2] == ["pr", "merge"]:
     pr = state["pr"]
+    if state.get("merge") == "refuse":
+        print("auto-merge is not allowed for this repository", file=sys.stderr)
+        save()
+        sys.exit(1)
+    pr["auto_merge"] = True
     if state.get("merge") == "never":
         save()
         sys.exit(0)
@@ -89,6 +95,9 @@ elif args[:2] == ["pr", "view"]:
     print(json.dumps({
         "state": "MERGED" if merged else "OPEN",
         "mergeCommit": {"oid": pr["merge_commit"]} if merged else None,
+        "autoMergeRequest": (
+            {"mergeMethod": "SQUASH"} if pr.get("auto_merge") and not merged else None
+        ),
         "baseRefName": pr["base"],
     }))
     save()
