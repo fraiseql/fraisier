@@ -91,12 +91,17 @@ application as `www-data`, say) that triggers deploys through it needs
   new `--merge-timeout`, default 1800 s); otherwise it prints the command that
   tags the version after the merge. An existing tag is never moved, and a
   failure to tag never fails the ship: it warns with the repair command. Turn
-  it off with `--no-tag` or `ship.tag: false`.
+  it off with `--no-tag` or `ship.tag: false`. Only a commit on
+  `origin/<ship.pr_base>` or origin's default branch is tagged, so a ship from
+  a feature branch (or a PR merged elsewhere) warns instead of tagging; and
+  ship does not wait for a PR whose auto-merge is not enabled.
 - **`fraisier version tag`** tags the commit where the version at `--ref`
   landed, and with `--backfill` every untagged version in the first-parent
   history. `--push` pushes the new tags (and only them) in one push,
   `--dry-run` lists them. Idempotent: tagged versions are skipped, a version
-  that lands twice is tagged at its first appearance with a warning.
+  that lands twice is tagged at its first appearance with a warning; without
+  `--ref`, a release commit found only on a feature branch is skipped with a
+  warning naming `--ref <sha>`.
 - **GitHub Releases, opt-in**: `ship.github_release: true`, or `version tag
   --release`, runs `gh release create v<version> --verify-tag
   --generate-notes` after the tag is pushed, skipping an existing release.

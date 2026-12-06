@@ -1114,7 +1114,7 @@ base. Commits of a merged feature branch are never tagged.
 
 | Option | Description |
 |--------|-------------|
-| `--ref REF` | History to read (default: `origin/<ship.pr_base>`, else `origin/<current branch>`). A `origin/…` ref is fetched first |
+| `--ref REF` | History to read: a branch or a commit SHA (default: `origin/<ship.pr_base>`, else `origin/<current branch>`). A `origin/…` ref is fetched first. Without `--ref`, only commits on `origin/<ship.pr_base>` or origin's default branch are tagged; a release commit found only on a feature branch is skipped with a warning naming `--ref <sha>` |
 | `--pyproject PATH`, `-f` | `pyproject.toml` to follow; its repository is the one tagged (default: `pyproject.toml`) |
 | `--backfill` | Tag every version in the history that has no tag, not just the version at `--ref` |
 | `--push` | Push the tags this run created, in one `git push` (never forced, never other tags) |
@@ -1457,7 +1457,15 @@ lands it on the branch, unless `--no-tag` or `ship.tag: false`:
   waits for the merge, i.e. with `--auto-merge --wait-deploy`: it polls the PR
   (up to `--merge-timeout`), fetches the base, checks that `pyproject.toml` at
   the merge commit has the shipped version, then tags and pushes. Otherwise it
-  prints the `fraisier version tag` command to run after the merge.
+  prints the `fraisier version tag` command to run after the merge. It does
+  not wait at all when auto-merge is not enabled on the PR (for example
+  because the repository refuses it): nothing would merge it, so it warns and
+  prints the same command instead of sitting out the timeout.
+
+Only a commit on `origin/<ship.pr_base>` or origin's default branch is tagged.
+A direct ship from a feature branch, or a PR merged into another branch, is
+not: `ship` warns and prints `fraisier version tag --ref <sha> --push`, which
+tags that commit if it really is a release.
 
 A tag that already exists is left where it is. A failure to tag, push or
 release never fails the ship: it prints a warning and the exact
