@@ -82,6 +82,10 @@ application as `www-data`, say) that triggers deploys through it needs
 
 ### Fixed
 
+- **libpq's `oauth_ca_file` (`PGOAUTHCAFILE`) is known.** A newer libpq
+  release added it, and the keyword-table check failed on any machine that had
+  it. A child process does not inherit an ambient `PGOAUTHCAFILE`.
+
 - **A failed deploy rolls back to its own environment's previous deploy.**
   Environments of a fraise share one bare repository, and rollback went back to
   its `HEAD`, which another environment's deploy may have moved: production
