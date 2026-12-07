@@ -26,6 +26,7 @@ floor in ``pyproject.toml`` honest.
 from __future__ import annotations
 
 import contextlib
+import uuid
 from typing import TYPE_CHECKING
 
 import pytest
@@ -1028,3 +1029,138 @@ class TestARefusedComparisonHidesEveryOtherFinding:
 
         assert " at 040_quoted.sql:3," in str(result.error), result.error
         assert "fraisier-drift-" not in str(result.error), result.error
+
+
+#: The tree's row-level security on ``core.tb_widget``.  The policy is spelt
+#: ``IN (1, 2)``, which PostgreSQL stores as ``= ANY (ARRAY[...])``: a respelling
+#: confiture 1.50.0 can only settle by having the live server plan both.
+_DDL_RLS = """ALTER TABLE core.tb_widget ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p_widget ON core.tb_widget USING (id IN (1, 2));
+"""
+
+_ENABLE_RLS = "ALTER TABLE core.tb_widget ENABLE ROW LEVEL SECURITY"
+_POLICY = "CREATE POLICY p_widget ON core.tb_widget USING (id IN (1, 2))"
+_POLICY_OPEN = "CREATE POLICY p_widget ON core.tb_widget USING (true)"
+
+
+def _migration_then(*statements: str) -> str:
+    """:data:`_MIGRATION_COMPLETE`, followed by *statements*."""
+    extra = "".join(
+        f"        self.connection.execute({statement!r})\n" for statement in statements
+    )
+    return _MIGRATION_COMPLETE.replace(
+        "    def down(self):", extra + "\n    def down(self):"
+    )
+
+
+class TestRowLevelSecurityFailsTheGateUnasked:
+    """confiture 1.50.0 compares row-level security and grades it ``critical``.
+
+    On 1.49.0 a table whose row-level security was off, or whose policy was
+    ``USING (true)`` in place of the tree's, was no drift at all, and the gate
+    passed it.  Measured on both published wheels against PostgreSQL 18 in
+    ``.phases/2026-12-07-confiture-1-50-probe/`` (``D_rls_disabled``,
+    ``B_policy_using_true``, ``E5_respelled+ro``): nothing and a passing gate on
+    1.49.0, ``critical``/exit 1/fails on 1.50.0, with nothing escalated.
+    """
+
+    def _migrated(self, tmp_path, drift_db, *statements: str) -> Path:
+        project = _project(
+            tmp_path,
+            drift_db,
+            _migration_then(*statements),
+            extra_ddl={"050_rls.sql": _DDL_RLS},
+        )
+        assert _migrate(project).success is True
+        return project
+
+    def test_a_database_that_matches_passes(self, tmp_path, drift_db) -> None:
+        """The control, as the owner: the respelt policy plans alike and passes."""
+        project = self._migrated(tmp_path, drift_db, _ENABLE_RLS, _POLICY)
+
+        result = _gate(project)
+
+        assert result.passed, result.summary()
+        assert result.exit_code == 0
+
+    def test_row_level_security_left_off_fails(self, tmp_path, drift_db) -> None:
+        project = self._migrated(tmp_path, drift_db, _POLICY)
+
+        result = _gate(project)
+
+        assert result.ran, result.error
+        assert not result.passed, result.summary()
+        assert "row_security_mismatch" in {i.kind for i in result.critical}
+        assert result.exit_code == 1
+
+    def test_an_open_policy_fails_without_a_scratch_server(
+        self, tmp_path, drift_db
+    ) -> None:
+        project = self._migrated(tmp_path, drift_db, _ENABLE_RLS, _POLICY_OPEN)
+
+        result = _gate(project)
+
+        assert not result.passed, result.summary()
+        assert "object_definition_mismatch" in {i.kind for i in result.critical}
+
+    @pytest.fixture
+    def drift_role(self, drift_db):
+        """A login role with ``USAGE`` on ``core`` and no ``SELECT`` on its table."""
+        role = f"fraisier_it_drift_{uuid.uuid4().hex[:8]}"
+        password = uuid.uuid4().hex
+        _exec("postgres", drift_db, f"CREATE ROLE {role} LOGIN PASSWORD '{password}'")
+        try:
+            yield role, password
+        finally:
+            with contextlib.suppress(Exception):
+                _exec(_DB, drift_db, f"DROP OWNED BY {role}")
+            with contextlib.suppress(Exception):
+                _exec("postgres", drift_db, f"DROP ROLE IF EXISTS {role}")
+
+    def _as(self, project: Path, drift_db, role: str, password: str) -> None:
+        """Point the environment YAML -- the drift role -- at *role*."""
+        from urllib.parse import quote
+
+        if drift_db.over_socket:
+            host = quote(drift_db.host, safe="")
+            url = f"postgresql://{role}:{password}@/{_DB}?host={host}"
+        else:
+            netloc = (
+                f"{drift_db.host}:{drift_db.port}" if drift_db.port else drift_db.host
+            )
+            url = f"postgresql://{role}:{password}@{netloc}/{_DB}"
+        env = project / "db" / "environments" / "production.yaml"
+        env.write_text(
+            f"name: production\ndatabase_url: {url}\ninclude_dirs:\n  - db/schema\n"
+        )
+
+    def test_a_drift_role_without_select_fails_closed(
+        self, tmp_path, drift_db, drift_role
+    ) -> None:
+        """The deploy-breaking case: a matching database, a read-only drift role."""
+        role, password = drift_role
+        project = self._migrated(tmp_path, drift_db, _ENABLE_RLS, _POLICY)
+        _exec(_DB, drift_db, f"GRANT USAGE ON SCHEMA core TO {role}")
+        self._as(project, drift_db, role, password)
+
+        result = _gate(project)
+
+        assert result.ran, result.error
+        assert not result.passed, result.summary()
+        assert "object_definition_mismatch" in {i.kind for i in result.critical}
+        assert "GRANT SELECT ON core.tb_widget" in result.summary()
+
+    def test_granting_select_is_the_fix(self, tmp_path, drift_db, drift_role) -> None:
+        role, password = drift_role
+        project = self._migrated(tmp_path, drift_db, _ENABLE_RLS, _POLICY)
+        _exec(
+            _DB,
+            drift_db,
+            f"GRANT USAGE ON SCHEMA core TO {role}",
+            f"GRANT SELECT ON core.tb_widget TO {role}",
+        )
+        self._as(project, drift_db, role, password)
+
+        result = _gate(project)
+
+        assert result.passed, result.summary()

@@ -339,7 +339,7 @@ wheels = [
 
 [[package]]
 name = "fraiseql-confiture"
-version = "1.49.0"
+version = "1.50.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "pglast" },
@@ -350,11 +350,11 @@ dependencies = [
     { name = "sqlglot" },
     { name = "typer" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/00/db/8202cbb0931141bb97e494cc61ad8312a55b57625c8db7f63f6687a78f6b/fraiseql_confiture-1.49.0.tar.gz", hash = "sha256:2193efec48988561700de0d35c9b5dde1692cc3764d7196fdfc63ca58d8f79ed", size = 4372201, upload-time = "2026-11-13T13:27:24.142Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/bd/10/f0d7effd4c398d49252a74652acb6cfe6f33da325a4a0c9319cc96939ccd/fraiseql_confiture-1.50.0.tar.gz", hash = "sha256:17bd72b469c60d16a261d5026de43559fd2dc79d26070cb311ae6efb592a034f", size = 4393112, upload-time = "2026-12-06T17:19:12.405Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/af/67/8307dc95310d79c8eccde5808790a55f6495699bb46c8e5dc603832bbb25/fraiseql_confiture-1.49.0-cp314-cp314-macosx_11_0_arm64.whl", hash = "sha256:57da3625a10dddbc8871e66fa25a065be2e2ff41766d285519705b4127ebaad9", size = 1782626, upload-time = "2026-11-13T13:27:19.847Z" },
-    { url = "https://files.pythonhosted.org/packages/29/fe/3d2c35b754f13cf72895bfab89c3f84b65e7cf1f7e8548a3589fdb39d526/fraiseql_confiture-1.49.0-cp314-cp314-manylinux_2_28_x86_64.whl", hash = "sha256:8ed2eeba3552e6a21431ece3bd4059953991bd1fb9424d3db2495c84cfb2a92c", size = 1809204, upload-time = "2026-11-13T13:27:21.518Z" },
-    { url = "https://files.pythonhosted.org/packages/83/93/5eb1e08bda2d0fdc6005f308f3f9f269e607a7753729f275c432e2fa8be9/fraiseql_confiture-1.49.0-cp314-cp314-win_amd64.whl", hash = "sha256:4e5d902f29b6d13db4a90f1b7853d1d67ab65630458350233117d550eb6791fe", size = 1728495, upload-time = "2026-11-13T13:27:22.745Z" },
+    { url = "https://files.pythonhosted.org/packages/0f/30/fc9d71a547722b26e834e72e9ad8e0bc296de9c131d34a1213d99a5866cc/fraiseql_confiture-1.50.0-cp314-cp314-macosx_11_0_arm64.whl", hash = "sha256:6c349ffeb014605bc4d543b4640a50a20009b6d91b984d99b29b1d0c9ffeab42", size = 1790309, upload-time = "2026-12-06T17:19:08.471Z" },
+    { url = "https://files.pythonhosted.org/packages/a7/c8/931ce2c4668c2b4f5b3d5bb24799b8ea25b8f048490f589e1ef895e9a646/fraiseql_confiture-1.50.0-cp314-cp314-manylinux_2_28_x86_64.whl", hash = "sha256:b88fa29fdb890b63688277a8a8a4572591cae059a2f4dda069ccb555e2c9e359", size = 1816833, upload-time = "2026-12-06T17:19:10.128Z" },
+    { url = "https://files.pythonhosted.org/packages/aa/7c/363c953f272e92cc9813d84a17a77e11cbe2f7575b942b233a536c4bd28e/fraiseql_confiture-1.50.0-cp314-cp314-win_amd64.whl", hash = "sha256:29f9c21845ee6141cafbb7bf42d0e70c633c4f7c7aead1e0981b0033ad1588d4", size = 1736295, upload-time = "2026-12-06T17:19:11.187Z" },
 ]
 
 [[package]]
@@ -418,7 +418,7 @@ requires-dist = [
     { name = "aiosqlite", marker = "extra == 'all-databases'", specifier = ">=0.19.0,<1.0" },
     { name = "click", specifier = ">=8.2.1,<9.0" },
     { name = "fastapi", specifier = ">=0.109.0,<1.0" },
-    { name = "fraiseql-confiture", specifier = ">=1.49.0,<1.50" },
+    { name = "fraiseql-confiture", specifier = ">=1.50.0,<1.51" },
     { name = "httpx", specifier = ">=0.27.0,<1.0" },
     { name = "httpx", marker = "extra == 'dev'", specifier = ">=0.27.0,<1.0" },
     { name = "jinja2", specifier = ">=3.1.0,<4.0" },

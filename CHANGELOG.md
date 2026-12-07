@@ -7,6 +7,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+**⚠️ Changes to read before upgrading:** confiture 1.50.0 is a security release
+(GHSA-x4q3-282j-v3m6, GHSA-g3f9-chmq-3m7h), and its drift check now fails a
+`post_migrate_check` that used to pass on a database whose row-level security,
+policies or routine security differ from the tree, and on one whose drift role
+cannot read a table with policies.
+
+### Changed
+
+- **confiture 1.50.0 is required** (`>=1.50.0,<1.51`). The drift gate runs its
+  `migrate validate --check-live-drift`; measured against PostgreSQL 18 on both
+  1.49.0 and 1.50.0, each of these passed the gate on 1.49.0 and fails it on
+  1.50.0 with nothing in `escalate`:
+  - ⚠️ a table whose `ENABLE` / `FORCE ROW LEVEL SECURITY` differs from the
+    tree (new kind `row_security_mismatch`, critical);
+  - ⚠️ a routine that runs `SECURITY DEFINER` where the tree says `INVOKER` (or
+    the reverse), or whose pinned `search_path` was dropped (new kind
+    `routine_security_mismatch`, critical). A changed body alone is still no
+    finding;
+  - ⚠️ a redefined policy: command, roles, permissive/restrictive, `USING` or
+    `WITH CHECK` (`object_definition_mismatch`, was a warning, and `USING
+    (true)` in place of the tree's expression was not reported at all);
+  - ⚠️ a stray policy, at either `extra_objects` setting, even on a tree that
+    declares no policy (`extra_object`, was `info` or nothing);
+  - ⚠️ **a policy the drift role cannot compare.** Without a `scratch_url`,
+    confiture compares a policy's expressions by having the live server plan
+    them, which needs `SELECT` on the table. When the tree spells an expression
+    otherwise than PostgreSQL stores it (`IN (1, 2)` is stored as `= ANY
+    (ARRAY[...])`) and the drift role (the environment YAML's `database_url`)
+    has no `SELECT` on that table, the policy is critical and the deploy fails
+    on a database that matches. The migration role usually owns its tables and
+    is not affected. If the gate runs as a read-only role, `GRANT SELECT` on
+    those tables to it, or set `scratch_url`; the item's message names the
+    table.
+
+  A redefined domain is still a warning, and a stray domain, schema or
+  extension keeps its grades, so `object_definition_mismatch` and
+  `extra_object` stay valid `escalate` kinds; the two new kinds are critical
+  and are not. `--exit-codes-json` is unchanged. confiture's other 1.50.0
+  changes (`migrate squash --from-build`, `ssh_tunnel` host-key checking,
+  `confiture mcp` paths) touch nothing fraisier runs.
+
 ## [0.101.0] - 2026-12-06
 
 **⚠️ Changes to read before upgrading:** the webhook no longer takes the git

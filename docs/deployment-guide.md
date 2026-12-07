@@ -1348,11 +1348,16 @@ list to carry it; before 1.15.0 a dropped foreign key was exit 0 with an
 
 ##### Strays the DDL never declared (`extra_objects`)
 
-A policy, domain, extension, schema or other object the live database holds
-and the DDL does not is an `extra_object`. confiture reports one only for a
-kind the DDL declares somewhere, and grades it `info`, so by default a stray
-policy on a tree that declares no policy is not reported at all and nothing
-here can stop on it.
+A domain, extension, schema or other object the live database holds and the
+DDL does not is an `extra_object`. confiture reports one only for a kind the
+DDL declares somewhere, and grades it `info`, so by default a stray domain on a
+tree that declares no domain is not reported at all and nothing here can stop
+on it.
+
+⚠️ A stray **policy** is the exception from confiture 1.50.0: it is `critical`
+at either setting, even on a tree that declares no policy, so the gate fails on
+it with nothing asked for. A permissive policy OR-ed onto a table's own opens
+every row. Up to 1.49.0 it was `info` (or nothing), and the deploy passed.
 
 ```yaml
 post_migrate_check:
@@ -1368,7 +1373,8 @@ an extension a DBA installed. `extra_object` is a valid `escalate` kind only
 together with it, because at the default the item is `info` and escalation
 promotes warnings; a config that names it without the opt-in is a validation
 error rather than a gate that cannot fire. Without `escalate` the items are
-reported as warnings and the deploy passes.
+reported as warnings and the deploy passes (a stray policy aside, which fails it
+either way).
 
 ##### Redefined views and objects (`view_definition_mismatch`, `object_definition_mismatch`)
 
@@ -1381,6 +1387,31 @@ confiture 1.36.0 adds two `warning` kinds:
 - `view_definition_mismatch`: a view or materialized view whose query the
   database holds otherwise (confiture#719). It is reported **only** on a scratch
   server.
+
+⚠️ From confiture 1.50.0 a redefined **policy** is `critical`, not a warning, and
+fails the gate on its own; a redefined domain, type or rule is still a warning,
+which is what `escalate: [object_definition_mismatch]` now promotes. Without a
+scratch server, confiture compares a policy's `USING` and `WITH CHECK` by asking
+the live server to plan both (`EXPLAIN`, read-only, nothing executed), so
+`USING (true)` in place of a tenant check, which 1.49.0 did not report at all,
+now stops the deploy.
+
+That planning needs the **drift role**, the role in the environment YAML's
+`database_url`, to have `SELECT` on each table with a policy whose expression
+the tree spells differently from PostgreSQL's own rendering of it (for example
+`IN (1, 2)`, stored as `= ANY (ARRAY[...])`). Without it the policy cannot be
+compared and confiture grades it `critical`, failing closed:
+
+```
+CRITICAL object_definition_mismatch public.tb_post.p_post: Policy
+'public.tb_post.p_post' expressions could not be compared on this server
+(permission denied for table tb_post), so the policy is not shown to match the
+tree and is reported critical. Grant the drift role SELECT on the table ...
+```
+
+The migration role usually owns its tables and is not affected. A gate run as a
+separate read-only role is: grant it `SELECT` on those tables, or set
+`scratch_url` so the comparison happens on a scratch server.
 
 The scratch server is the environment YAML's `scratch_url`: a writable server
 where confiture creates a throwaway database, builds the tree and reads it back.
@@ -1407,6 +1438,22 @@ itself, and a scratch server without pg_tviews is refused with `CONFIG_014`,
 exit 5, so the gate cannot run. Up to 1.36.0 such a tree was built with each
 TVIEW as a plain table, and the gate failed on a false `missing_table`
 (confiture#730).
+
+##### Row-level security and routine security (confiture 1.50.0)
+
+Two kinds are new in confiture 1.50.0, and both are `critical`, so neither needs
+nor accepts `escalate`:
+
+- `row_security_mismatch`: a table whose `ENABLE` / `FORCE ROW LEVEL SECURITY`
+  differs from the tree's. A table with row-level security switched off makes
+  every policy on it inert; up to 1.49.0 the gate passed it.
+- `routine_security_mismatch`: a routine that runs `SECURITY DEFINER` where the
+  tree says `SECURITY INVOKER` (or the reverse), or whose pinned `search_path`
+  was dropped or added. A changed body alone is still no finding.
+
+⚠️ A database that drifted this way before the upgrade fails its next deploy with
+`on_critical: fail`. Bring the database back to the tree (or the tree to the
+database) rather than disabling the gate.
 
 ### TVIEWs after a restore or a failover (#422)
 

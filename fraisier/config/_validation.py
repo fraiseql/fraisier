@@ -945,7 +945,8 @@ def _validate_post_migrate_check(fraise_name: str, db: dict) -> list[str]:
         errors.append(
             f"{fraise_name}: {location}.escalate names extra_object, which needs "
             f"{location}.extra_objects: all (at the default confiture grades a "
-            f"stray object info, and escalation only promotes warnings)"
+            f"stray object info, and escalation only promotes warnings; a stray "
+            f"policy needs neither, confiture grades it critical)"
         )
 
     return errors

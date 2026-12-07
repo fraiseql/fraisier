@@ -1,0 +1,41 @@
+{
+  "check": "live_drift",
+  "database_name": "fraisier_probe_cf150",
+  "expected_schema_source": "file:/tmp/fraisier-drift-mm4rwsr3/expected_schema.sql",
+  "has_drift": true,
+  "has_critical_drift": true,
+  "critical_count": 1,
+  "warning_count": 0,
+  "info_count": 0,
+  "tables_checked": 2,
+  "columns_checked": 5,
+  "indexes_checked": 0,
+  "constraints_checked": 3,
+  "constraint_definitions_compared": 3,
+  "objects_checked": 0,
+  "detection_time_ms": 1,
+  "drift_items": [
+    {
+      "type": "object_definition_mismatch",
+      "severity": "critical",
+      "object": "public.tb_post.p_post",
+      "expected": "CREATE POLICY p_post ON tb_post AS PERMISSIVE FOR all TO PUBLIC USING (fk_user IN (1, 2))",
+      "actual": "CREATE POLICY p_post ON public.tb_post AS PERMISSIVE FOR all TO PUBLIC USING (fk_user = ANY(ARRAY[CAST(1 AS bigint), CAST(2 AS bigint)]))",
+      "message": "Policy 'public.tb_post.p_post' expressions could not be compared on this server (permission denied for table tb_post), so the policy is not shown to match the tree and is reported critical. Grant the drift role SELECT on the table (GRANT SELECT ON public.tb_post TO <role>), or compare with a scratch server (drift.scratch_url / --scratch-url)",
+      "subject": {
+        "schema": "public",
+        "relation": null,
+        "name": "tb_post.p_post",
+        "arguments": null,
+        "role": null,
+        "kind": "policy"
+      }
+    }
+  ],
+  "ok": true,
+  "command": "migrate validate",
+  "parser": {
+    "pglast": "8.7",
+    "pg_major": 18
+  }
+}
