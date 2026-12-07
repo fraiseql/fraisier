@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.102.0] - 2026-12-07
+
 **⚠️ Changes to read before upgrading:** confiture 1.50.0 is a security release
 (GHSA-x4q3-282j-v3m6, GHSA-g3f9-chmq-3m7h), and its drift check now fails a
 `post_migrate_check` that used to pass on a database whose row-level security,
