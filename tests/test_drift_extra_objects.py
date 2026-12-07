@@ -7,9 +7,15 @@ so ``escalate`` can fail a deploy on one.  So escalating ``extra_object`` means
 nothing without the opt-in, and the gate refuses that pairing rather than run
 a check that cannot fire.
 
-The two payloads are the wire bytes of live confiture 1.30.0 runs, preserved in
+A stray *policy* is the exception from confiture 1.50.0: ``critical`` at either
+setting, so it fails the gate unasked (``tests/test_drift_confiture_1_50.py``).
+The escalation payload is therefore a stray domain under ``--extra-objects all``,
+the wire bytes of the published 1.50.0 wheel against PostgreSQL 18
+(``.phases/2026-12-07-confiture-1-50-probe/``, scenario ``H_stray_domain+all``).
+The ``info`` payload is a live confiture 1.30.0 run, preserved in
 ``.phases/2026-10-06-python-3-14-floor/wire-extra-object.json`` by
-``capture_extra_object_wire.py``; nothing here is composed by hand.
+``capture_extra_object_wire.py``; 1.50.0 grades the same case the same
+(``H2_stray_domain_declared``). Nothing here is composed by hand.
 """
 
 from __future__ import annotations
@@ -42,32 +48,13 @@ _REPORT = {
     "parser": {"pglast": "8.4", "pg_major": 18},
 }
 
-#: ``policy_undeclared`` under ``--extra-objects all``: a policy on a table, in
-#: a tree that declares no policy.  Graded ``warning``.
-STRAY_POLICY = {
-    **_REPORT,
-    "warning_count": 1,
-    "drift_items": [
-        {
-            "type": "extra_object",
-            "severity": "warning",
-            "object": "app.tb_item.stray_pol",
-            "expected": None,
-            "actual": "app.tb_item.stray_pol",
-            "message": (
-                "Policy 'app.tb_item.stray_pol' exists but is not in expected schema"
-            ),
-            "subject": {
-                "schema": "app",
-                "relation": None,
-                "name": "tb_item.stray_pol",
-                "arguments": None,
-                "role": None,
-                "kind": "policy",
-            },
-        }
-    ],
-}
+#: A stray domain on a tree that declares none, under ``--extra-objects all``.
+#: Graded ``warning`` (on 1.49.0 and 1.50.0 alike).
+STRAY_DOMAIN_ALL = json.loads(
+    (
+        Path(__file__).parent / "fixtures/confiture/drift-1.50-stray-domain-all.json"
+    ).read_text()
+)
 
 #: ``domain_declared`` at the default: a second domain in a tree that declares
 #: one.  Graded ``info`` -- the grade escalation never reads.
@@ -182,18 +169,18 @@ class TestTheFlag:
 
 
 class TestEscalation:
-    def test_a_stray_policy_fails_the_gate_when_asked_for(self, project: Path) -> None:
+    def test_a_stray_domain_fails_the_gate_when_asked_for(self, project: Path) -> None:
         result, _ = _gate(
-            project, STRAY_POLICY, extra_objects="all", escalate=("extra_object",)
+            project, STRAY_DOMAIN_ALL, extra_objects="all", escalate=("extra_object",)
         )
         assert not result.passed
         assert result.ran
-        assert [i.object_name for i in result.critical] == ["app.tb_item.stray_pol"]
+        assert [i.object_name for i in result.critical] == ["public.d_code"]
 
     def test_unescalated_it_is_a_warning_and_the_gate_passes(
         self, project: Path
     ) -> None:
-        result, _ = _gate(project, STRAY_POLICY, extra_objects="all")
+        result, _ = _gate(project, STRAY_DOMAIN_ALL, extra_objects="all")
         assert result.passed
         assert [i.kind for i in result.warnings] == ["extra_object"]
 

@@ -11,12 +11,16 @@ where they fire:
 * ``object_definition_mismatch`` (a redefined domain, type, policy or rule) fires
   at both tiers. Without a scratch server an expression in one is compared only
   for presence, but a role, a ``NOT NULL`` or a base type is compared, so it
-  needs no opt-in.
+  needs no opt-in. From confiture 1.50.0 a redefined *policy* is ``critical``
+  instead (``tests/test_drift_confiture_1_50.py``); a domain is still a warning,
+  which is what escalation promotes here.
 
-The payloads are the ``migrate validate --check-live-drift`` bytes of the
-published 1.36.0 wheel against pg_tviews 0.1.0-beta.27, never composed:
-``.phases/2026-10-12-confiture-1-36-probe/driver14.py --wire``, scenarios
-``AD_view_redef+scratch`` and ``AK_policy_roles``.
+The payloads are the ``migrate validate --check-live-drift`` bytes of published
+wheels, never composed: the view from 1.36.0 against pg_tviews 0.1.0-beta.27
+(``.phases/2026-10-12-confiture-1-36-probe/driver14.py --wire``, scenario
+``AD_view_redef+scratch``), the domain from 1.50.0 against PostgreSQL 18
+(``.phases/2026-12-07-confiture-1-50-probe/driver.py --wire``, scenario
+``F3_domain_notnull``).
 """
 
 from __future__ import annotations
@@ -34,7 +38,7 @@ FIXTURES = Path(__file__).parent / "fixtures" / "confiture"
 VIEW_REDEFINED = json.loads(
     (FIXTURES / "drift-view-definition-mismatch.json").read_text()
 )
-POLICY_REDEFINED = json.loads(
+DOMAIN_REDEFINED = json.loads(
     (FIXTURES / "drift-object-definition-mismatch.json").read_text()
 )
 
@@ -150,7 +154,7 @@ class TestObjectDefinitionMismatch:
     def test_unescalated_it_is_a_warning_and_the_gate_passes(
         self, project: Path
     ) -> None:
-        result, _ = _gate(project, POLICY_REDEFINED)
+        result, _ = _gate(project, DOMAIN_REDEFINED)
 
         assert result.passed
         assert [i.kind for i in result.warnings] == ["object_definition_mismatch"]
@@ -159,7 +163,7 @@ class TestObjectDefinitionMismatch:
         self, project: Path
     ) -> None:
         result, _ = _gate(
-            project, POLICY_REDEFINED, escalate=("object_definition_mismatch",)
+            project, DOMAIN_REDEFINED, escalate=("object_definition_mismatch",)
         )
 
         assert not result.passed

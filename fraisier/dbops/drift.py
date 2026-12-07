@@ -135,6 +135,14 @@ CHECK_FLAGS: dict[str, str] = {
 #: never reads.  So the kind is escalatable only with ``extra_objects="all"``,
 #: and :func:`check_schema_drift` refuses the pairing without it.
 #:
+#: ⚠️ From confiture 1.50.0 a stray **policy** is not a warning at all: it is
+#: ``critical`` at either ``extra_objects`` setting, even on a tree that declares
+#: no policy, because a permissive one OR-ed onto a table's own opens every row.
+#: Every other stray kind keeps its grade (``warning`` under ``all``, ``info`` at
+#: the default), so the row and the refusal both stand.  Measured on the
+#: published 1.49.0 and 1.50.0 wheels in
+#: ``.phases/2026-12-07-confiture-1-50-probe/`` (``C`` to ``C3``, ``H``, ``H2``).
+#:
 #: ``view_definition_mismatch`` and ``object_definition_mismatch`` are the
 #: seventh and eighth (confiture 1.36.0, #719 and #708), both ``warning``,
 #: measured on the published wheel against pg_tviews 0.1.0-beta.27 in
@@ -145,6 +153,22 @@ CHECK_FLAGS: dict[str, str] = {
 #: it unless that key is set.  A redefined domain or policy is reported at both
 #: tiers (a role or ``NOT NULL`` always; an expression only at the materialised
 #: one), so it needs no such opt-in.
+#:
+#: ⚠️ From confiture 1.50.0 ``object_definition_mismatch`` has **two grades**: a
+#: redefined policy is ``critical`` (command, roles, permissive/restrictive,
+#: ``USING``, ``WITH CHECK``), at both tiers, and fails the gate on its own; a
+#: redefined domain is still ``warning``.  So the row keeps its meaning for
+#: domains, types and rules.  Without a scratch server confiture now compares a
+#: policy's expressions by having the live server plan them (``EXPLAIN``,
+#: nothing executed), so ``USING (true)`` in place of a tenant check, which
+#: 1.49.0 did not report at all, is critical.  A policy that server cannot plan
+#: is critical too, failing closed: that is the drift role lacking ``SELECT`` on
+#: the table, and it bites only when the tree spells an expression otherwise
+#: than the catalog's deparse (``IN (1, 2)`` against ``= ANY (ARRAY[...])``),
+#: since confiture plans only expressions whose parse trees differ.  The item's
+#: message says what to do: grant the drift role ``SELECT`` on the table, or set
+#: ``scratch_url``.  Measured in ``.phases/2026-12-07-confiture-1-50-probe/``
+#: (``B`` to ``B3``, ``E`` to ``E9``, ``F`` to ``F3``).
 #:
 #: ⚠️ ``missing_constraint`` and ``constraint_mismatch`` are **not** rows here,
 #: and their absence is the point.  confiture 1.26.0 grades both ``critical``
@@ -166,6 +190,29 @@ CHECK_FLAGS: dict[str, str] = {
 #: nothing.  Leaving them out makes a configuration that names one a
 #: validation error, which says the true thing: the deploy already stops.
 #:
+#: ``row_security_mismatch`` and ``routine_security_mismatch`` (confiture 1.50.0)
+#: are not rows for the same reason: both are ``critical`` from their first
+#: release.  The first is a table whose ``ENABLE`` / ``FORCE ROW LEVEL
+#: SECURITY`` differs from the tree's (every policy on a table with row-level
+#: security off is inert); the second a routine that is ``SECURITY DEFINER``
+#: where the tree says ``INVOKER``, or the reverse, or that lost or gained a
+#: pinned ``search_path``.  A changed body alone is still no finding.  1.49.0
+#: reported neither.  Measured in ``.phases/2026-12-07-confiture-1-50-probe/``:
+#:
+#: ===================================  ====================  ========================
+#: scenario                             1.49.0                1.50.0
+#: ===================================  ====================  ========================
+#: ``D_rls_disabled``                   nothing, passes       critical, exit 1, fails
+#: ``D2_force_dropped``                 nothing, passes       critical, exit 1, fails
+#: ``G_routine_definer``                nothing, passes       critical, exit 1, fails
+#: ``G2_routine_search_path_dropped``   nothing, passes       critical, exit 1, fails
+#: ``B_policy_using_true``              nothing, passes       critical, exit 1, fails
+#: ``B2_policy_roles``                  warn, exit 0, passes  critical, exit 1, fails
+#: ``C_stray_policy`` (default)         info, exit 0, passes  critical, exit 1, fails
+#: ``E5_respelled+ro`` (no ``SELECT``)  nothing, passes       critical, exit 1, fails
+#: ``F3_domain_notnull``                warn, exit 0, passes  warn, exit 0, passes
+#: ===================================  ====================  ========================
+#:
 #: The list is closed on purpose.  ``escalate`` is validated against it, so a
 #: misspelt kind is a configuration error rather than a gate that silently
 #: declines to fire — which is the #262 shape, and the one this gate exists to
@@ -183,9 +230,10 @@ ESCALATABLE_KINDS: tuple[str, ...] = (
 
 #: What ``--extra-objects`` may say (confiture 1.30.0, confiture#596).  At
 #: ``declared`` -- confiture's default, and what fraisier sends by not sending
-#: the flag -- a stray schema, extension, domain, policy, … is reported only for
-#: a kind the DDL declares, and graded ``info``.  At ``all`` every stray object
-#: is reported, graded ``warning``.
+#: the flag -- a stray schema, extension, domain, … is reported only for a kind
+#: the DDL declares, and graded ``info``.  At ``all`` every stray object is
+#: reported, graded ``warning``.  A stray policy is the exception from confiture
+#: 1.50.0: ``critical`` at both, whatever the tree declares.
 EXTRA_OBJECTS_MODES: tuple[str, ...] = ("declared", "all")
 
 #: The drift kind confiture reports only at the materialised tier (1.36.0).
@@ -894,7 +942,8 @@ def check_schema_drift(
             declines to fire is what this one exists to prevent.
         extra_objects: ``declared`` (the default) leaves confiture's own
             reading of stray objects alone; ``all`` passes ``--extra-objects
-            all`` to the live-drift check so every stray object is a warning.
+            all`` to the live-drift check so every stray object is a warning
+            (a stray policy is critical either way from confiture 1.50.0).
             ``escalate`` may name ``extra_object`` only with ``all``.
 
     Returns:
@@ -933,7 +982,9 @@ def check_schema_drift(
         )
 
     # At the default an `extra_object` is graded `info`, which escalation never
-    # reads, so naming it there is the same silent no-op as a misspelt kind.
+    # reads, so naming it there is the same silent no-op as a misspelt kind.  (A
+    # stray policy is critical at either setting from confiture 1.50.0, so it
+    # needs no escalation.)
     if extra_objects not in EXTRA_OBJECTS_MODES:
         return DriftResult(
             passed=False,
@@ -951,7 +1002,8 @@ def check_schema_drift(
                 "cannot escalate 'extra_object' without extra_objects: all. "
                 "confiture grades a stray object `info` unless asked to report "
                 "every one, and escalation promotes only warnings, so the gate "
-                "would never fire on it"
+                "would never fire on it (a stray policy needs no escalation: "
+                "confiture grades it critical at either setting)"
             ),
         )
 

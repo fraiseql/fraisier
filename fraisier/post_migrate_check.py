@@ -42,7 +42,10 @@ deploy that succeeded.  It follows ``enabled`` — declining the gate declines i
 A lost or re-pointed constraint is **not** on that list and needs no
 escalation: confiture 1.26.0 grades it ``critical``, so the gate already stops
 on it (confiture#506/#518).  Naming one is a configuration error, which says
-the true thing — the deploy stops either way.
+the true thing — the deploy stops either way.  The same holds from confiture
+1.50.0 for ``row_security_mismatch``, ``routine_security_mismatch``, a redefined
+or stray policy, and a policy the drift role cannot plan for lack of ``SELECT``
+on its table: all ``critical``, all unasked.
 """
 
 from __future__ import annotations
