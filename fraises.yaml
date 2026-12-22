@@ -44,4 +44,5 @@ ship:
     - name: pytest
       command: ["uv", "run", "pytest"]
       phase: test
-      timeout: 300
+      # The suite takes ~8 min (8 358 tests, 2026-12-22); 300 s aborted the ship.
+      timeout: 900
