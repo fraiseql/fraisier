@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **The pre-migration dump gate works without `database_url`.** With none
+  configured, `has_pending` and the migrations fall back to confiture's own
+  connection, but the dump was handed an empty string, which `PgConn` refuses
+  (`not a PostgreSQL URL`). Every `migrate` deploy with a migration to apply
+  aborted before migrating; the revert left the database untouched. The dump
+  now connects to the gated database with libpq's defaults
+  (`postgresql:///<name>`: the local socket, as the run-as user).
+
 ## [0.102.0] - 2026-12-07
 
 **⚠️ Changes to read before upgrading:** confiture 1.50.0 is a security release
