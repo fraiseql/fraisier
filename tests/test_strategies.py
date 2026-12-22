@@ -254,7 +254,7 @@ class TestMigrateStrategyPreMigrateDumpGate:
         mock_backup.assert_called_once_with(
             db_name="proddb",
             output_dir="/var/backups/gate",
-            database_url="",
+            database_url="postgresql:///proddb",
             compression="zstd:9",
             mode="full",
             jobs=1,
@@ -418,6 +418,34 @@ class TestMigrateStrategyPreMigrateDumpGate:
 
         assert not result.success
         mock_cleanup.assert_not_called()
+
+    @patch("fraisier.dbops.confiture.has_pending", return_value=True)
+    @patch("fraisier.dbops.backup.run_backup")
+    @patch("fraisier.strategies._core.migrate_up")
+    @patch("fraisier.strategies._core.preflight")
+    def test_dump_without_database_url_connects_by_name(
+        self, mock_preflight, mock_up, mock_backup, mock_pending
+    ):
+        """No ``database_url`` configured: the dump connects as confiture does.
+
+        ``has_pending`` and the migrations fall back to confiture's own
+        connection when fraisier has no URL; the dump handed ``""`` instead,
+        and ``PgConn`` refused it ("not a PostgreSQL URL"), aborting every
+        deploy that had a migration to apply. It gets libpq's defaults for
+        the gated database: the local socket, as the run-as user.
+        """
+        from fraisier.dbops._pgconn import PgConn
+        from fraisier.dbops.backup import BackupResult
+
+        mock_backup.return_value = BackupResult(success=True, backup_path="p.dump")
+        mock_up.return_value = MigrationResult(success=True, steps_applied=1)
+
+        result = self._strategy().execute(CONFIG, migrations_dir=MDIR)
+
+        assert result.success
+        conn = PgConn.parse(mock_backup.call_args.kwargs["database_url"])
+        assert conn.dbname == "proddb"
+        assert "host" not in conn.params
 
     def test_get_strategy_wires_dump_config(self):
         strategy = get_strategy(

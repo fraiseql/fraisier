@@ -150,7 +150,12 @@ class MigrateStrategy(Strategy):
         result = run_backup(
             db_name=self._db_name,
             output_dir=output_dir,
-            database_url=db_url or "",
+            # No URL configured: confiture already resolved its own connection
+            # for has_pending, and the dump takes libpq's defaults for the
+            # gated database (local socket, run-as user). An empty string is
+            # not a URL PgConn accepts, and refusing it aborted every deploy
+            # with a migration to apply. db_name passed validate_pg_identifier.
+            database_url=db_url or f"postgresql:///{self._db_name}",
             compression=self._dump_config.get("compression", "zstd:9"),
             mode="full",
             jobs=int(self._dump_config.get("jobs", 1)),
